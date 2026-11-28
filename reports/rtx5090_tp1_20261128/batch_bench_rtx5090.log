@@ -1,0 +1,43 @@
+# BatchDFlash2 (GAMMA=7, MXFP8 + FP8 KV rings, c=1,8,16,32)
+>>> BatchDFlash2 C=1 <<<
+engine: load 41.3s, GPU 19.83 GB (slots 1 x 1024 tokens, spec 7: 1.24 GB besides the weights), 13.30 GB free
+engine: 1 requests, 256 output tokens; admission 0.92s, decode 0.58s in 52 steps (11.1 ms per step with all 1)
+spec: up to 7 drafts per step (threshold 0.30), 6.385 rows, 4.904 tokens per sequence and step (4.000 drafts accepted), draft 1.63 ms, verify 9.92 ms
+AGGREGATE 170.8 tok/s (256 output tokens / 1.50s from the first prefill to the last token)
+>>> BatchDFlash2 C=8 <<<
+engine: load 41.9s, GPU 21.42 GB (slots 8 x 1024 tokens, spec 7: 2.81 GB besides the weights), 11.71 GB free
+engine: 8 requests, 2029 output tokens; admission 1.13s, decode 1.95s in 91 steps (21.5 ms per step with all 8)
+spec: up to 7 drafts per step (threshold 0.30), 5.839 rows, 3.497 tokens per sequence and step (2.524 drafts accepted), draft 1.51 ms, verify 19.61 ms
+AGGREGATE 658.5 tok/s (2029 output tokens / 3.08s from the first prefill to the last token)
+>>> BatchDFlash2 C=16 <<<
+engine: load 52.8s, GPU 23.22 GB (slots 16 x 1024 tokens, spec 7: 4.59 GB besides the weights), 9.92 GB free
+engine: 16 requests, 4075 output tokens; admission 0.84s, decode 2.62s in 95 steps (24.8 ms per step with all 16)
+spec: up to 7 drafts per step (threshold 0.30), 5.738 rows, 3.322 tokens per sequence and step (2.345 drafts accepted), draft 4.61 ms, verify 24.71 ms
+AGGREGATE 1176.7 tok/s (4075 output tokens / 3.46s from the first prefill to the last token)
+>>> BatchDFlash2 C=32 <<<
+engine: load 49.5s, GPU 26.79 GB (slots 32 x 1024 tokens, spec 7: 8.14 GB besides the weights), 6.35 GB free
+engine: 32 requests, 8091 output tokens; admission 1.31s, decode 3.06s in 103 steps (31.8 ms per step with all 32)
+spec: up to 7 drafts per step (threshold 0.30), 5.800 rows, 3.498 tokens per sequence and step (2.527 drafts accepted), draft 3.06 ms, verify 26.36 ms
+AGGREGATE 1850.9 tok/s (8091 output tokens / 4.37s from the first prefill to the last token)
+
+# BatchDrafter DSpark (GAMMA=4, c=8,16,32,64)
+>>> BatchDrafter DSpark C=8 <<<
+engine: load 35.1s, GPU 20.56 GB (slots 8 x 640 tokens, spec 4: 1.96 GB besides the weights), 12.58 GB free
+engine: 8 requests, 3005 output tokens; admission 0.71s, decode 3.39s in 213 steps (16.5 ms per step with all 8)
+spec: up to 4 drafts per step (threshold 0.50), 4.646 rows, 2.449 tokens per sequence and step (1.458 drafts accepted), draft 0.85 ms, verify 15.13 ms
+AGGREGATE 733.3 tok/s (3005 output tokens / 4.10s from the first prefill to the last token)
+>>> BatchDrafter DSpark C=16 <<<
+engine: load 33.8s, GPU 21.67 GB (slots 16 x 640 tokens, spec 4: 3.06 GB besides the weights), 11.47 GB free
+engine: 16 requests, 6765 output tokens; admission 0.95s, decode 4.73s in 251 steps (19.8 ms per step with all 16)
+spec: up to 4 drafts per step (threshold 0.50), 4.299 rows, 2.415 tokens per sequence and step (1.423 drafts accepted), draft 1.08 ms, verify 18.08 ms
+AGGREGATE 1191.0 tok/s (6765 output tokens / 5.68s from the first prefill to the last token)
+>>> BatchDrafter DSpark C=32 <<<
+engine: load 34.0s, GPU 23.89 GB (slots 32 x 640 tokens, spec 4: 5.26 GB besides the weights), 9.25 GB free
+engine: 32 requests, 13285 output tokens; admission 0.59s, decode 6.12s in 269 steps (24.0 ms per step with all 32)
+spec: up to 4 drafts per step (threshold 0.50), 4.361 rows, 2.437 tokens per sequence and step (1.445 drafts accepted), draft 0.84 ms, verify 21.75 ms
+AGGREGATE 1980.5 tok/s (13285 output tokens / 6.71s from the first prefill to the last token)
+>>> BatchDrafter DSpark C=64 <<<
+engine: load 34.3s, GPU 28.28 GB (slots 64 x 640 tokens, spec 4: 9.65 GB besides the weights), 4.85 GB free
+engine: 64 requests, 27432 output tokens; admission 0.54s, decode 7.52s in 268 steps (31.2 ms per step with all 64)
+spec: up to 4 drafts per step (threshold 0.50), 4.328 rows, 2.457 tokens per sequence and step (1.467 drafts accepted), draft 1.09 ms, verify 26.82 ms
+AGGREGATE 3404.8 tok/s (27432 output tokens / 8.06s from the first prefill to the last token)
