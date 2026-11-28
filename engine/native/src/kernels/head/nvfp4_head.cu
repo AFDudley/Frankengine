@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ingine::kernels::head {
 namespace {
@@ -115,9 +116,10 @@ __device__ __forceinline__ void project_tile(const __nv_bfloat16* x, int M, Nvfp
   }
 }
 
-template<int K, int Split, bool Head, bool Raw = false>
+template<int K, int Split, bool Head, bool Raw = false, bool Bf16Out = false>
 __global__ void __launch_bounds__(Split * 32)
-project(const __nv_bfloat16* x, int M, Nvfp4Matrix w, float* logits, Candidate* scratch) {
+project(const __nv_bfloat16* x, int M, Nvfp4Matrix w, std::conditional_t<Bf16Out, __nv_bfloat16, float>* logits,
+        Candidate* scratch) {
   __shared__ float partial[Split][32][4];
   __shared__ Candidate candidates[Head ? 8 : 1][Tile];
   const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
@@ -145,7 +147,10 @@ project(const __nv_bfloat16* x, int M, Nvfp4Matrix w, float* logits, Candidate* 
           if (logits && r < w.rows) logits[size_t(m) * w.rows + r] = score;
           if (scratch) candidates[m][r % Tile] = {score, r < w.rows ? w.v_begin + r : INT32_MAX};
         } else if (r < w.rows) {
-          logits[size_t(m) * w.rows + r] = __bfloat162float(__float2bfloat16_rn(dot));
+          if constexpr (Bf16Out)
+            logits[size_t(m) * w.rows + r] = __float2bfloat16_rn(dot);
+          else
+            logits[size_t(m) * w.rows + r] = __bfloat162float(__float2bfloat16_rn(dot));
         }
       }
     }
@@ -379,20 +384,33 @@ void gemv_nvfp4(const __nv_bfloat16* x, int cols, Nvfp4Matrix w, float* out, cud
     throw std::invalid_argument("gemv_nvfp4 supports input widths 2304 and 9216");
 }
 
-void project_nvfp4(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, float* out, cudaStream_t stream) {
+template<class Out>
+static void project_rows(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, Out* out, cudaStream_t stream) {
+  if (!x || !out || !w.codes || !w.scales || M < 1 || M > 8 || w.rows < 1)
+    throw std::invalid_argument("invalid project_nvfp4 arguments");
+  constexpr bool Bf16Out = std::is_same_v<Out, __nv_bfloat16>;
   const dim3 tiles((w.rows - 1) / Tile + 1);
   if (cols == 2048)
-    dense::launch_ex(project<2048, 8, false>, tiles, 256, 0, 1, false, stream, x, M, w, out, nullptr);
+    dense::launch_ex(project<2048, 8, false, false, Bf16Out>, tiles, 256, 0, 1, false, stream, x, M, w, out, nullptr);
   else if (cols == 2304)
-    dense::launch_ex(project<2304, 6, false>, tiles, 192, 0, 1, false, stream, x, M, w, out, nullptr);
+    dense::launch_ex(project<2304, 6, false, false, Bf16Out>, tiles, 192, 0, 1, false, stream, x, M, w, out, nullptr);
   else if (cols == 3456)
-    dense::launch_ex(project<3456, 9, false>, tiles, 288, 0, 1, false, stream, x, M, w, out, nullptr);
+    dense::launch_ex(project<3456, 9, false, false, Bf16Out>, tiles, 288, 0, 1, false, stream, x, M, w, out, nullptr);
   else if (cols == 4096)
-    dense::launch_ex(project<4096, 8, false>, tiles, 256, 0, 1, false, stream, x, M, w, out, nullptr);
+    dense::launch_ex(project<4096, 8, false, false, Bf16Out>, tiles, 256, 0, 1, false, stream, x, M, w, out, nullptr);
   else if (cols == 6912)
-    dense::launch_ex(project<6912, 9, false>, tiles, 288, 0, 1, false, stream, x, M, w, out, nullptr);
+    dense::launch_ex(project<6912, 9, false, false, Bf16Out>, tiles, 288, 0, 1, false, stream, x, M, w, out, nullptr);
   else
     throw std::invalid_argument("Unsupported DFlash2 NVFP4 projection width");
+}
+
+void project_nvfp4(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, float* out, cudaStream_t stream) {
+  project_rows(x, M, cols, w, out, stream);
+}
+
+void project_nvfp4_bf16(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w,
+                        __nv_bfloat16* out, cudaStream_t stream) {
+  project_rows(x, M, cols, w, out, stream);
 }
 
 std::size_t nvfp4_topk16_small_workspace(int M, int rows) {

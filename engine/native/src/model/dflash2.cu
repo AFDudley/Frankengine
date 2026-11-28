@@ -36,8 +36,9 @@ namespace draft = kernels::draft;
 constexpr int H = 2304, I = 6912, Q = 4096, KV = 1024, W = 2048;
 constexpr int D = 128, QHeads = Q / D, KVHeads = KV / D;
 constexpr int Group = 16, Groups = H / Group, Coefficients = 4 * Groups;
-constexpr int CommitBatch = 128, Threads = 128;
+constexpr int CommitBatch = 128, Threads = 128, LayerCount = 5;
 constexpr int Block = DFlash2::block, Proposals = Block - 1;
+static_assert(Block == 8 && Coefficients == 576 && Coefficients % 16 == 0 && (KV / 2) % 16 == 0);
 constexpr int Rank = 256, Vocabulary = 201024, AttentionTile = 128;
 
 __host__ __device__ constexpr bool short_attention(int position) {
@@ -218,46 +219,67 @@ __global__ void select_commit_count(const int* accepted, cudaGraphConditionalHan
   cudaGraphSetConditional(handle, *accepted);
 }
 
-__global__ void store_commit(const Bf* keys, const Bf* values, const Bf* knorm, int kv_heads,
-                             const int* position, const int* accepted, Bf* key_ring, Bf* value_ring,
-                             Bf* undo_keys, Bf* undo_values) {
-  const int head = blockIdx.x % kv_heads, row = blockIdx.x / kv_heads;
-  if (row > *accepted) return;
-  const int pos = *position + row;
-  const int slot = pos % W;
-  const int source = (row * kv_heads + head) * D;
-  const int destination = (slot * kv_heads + head) * D;
+struct CommitRing {
+  Bf* keys;
+  Bf* values;
+  const Bf* knorm;
+};
+
+struct CommitRings {
+  CommitRing layer[LayerCount];
+};
+
+template<bool Fast>
+__device__ __forceinline__ void store_commit_head(const Bf* key, const Bf* value, CommitRing ring,
+                                                  int destination, int pos, Bf* undo_keys,
+                                                  Bf* undo_values, int undo_offset) {
+  Bf* key_slot = ring.keys + destination;
+  Bf* value_slot = ring.values + destination;
   const int lane = threadIdx.x;
-  if (pos >= W) {
-    undo_keys[source + lane] = key_ring[destination + lane];
-    undo_values[source + lane] = value_ring[destination + lane];
+  if constexpr (Fast) {
+    if (lane < D / VectorWidth) {
+      if (pos >= W && undo_keys) {
+        reinterpret_cast<uint4*>(undo_keys + undo_offset)[lane] = reinterpret_cast<const uint4*>(key_slot)[lane];
+        reinterpret_cast<uint4*>(undo_values + undo_offset)[lane] = reinterpret_cast<const uint4*>(value_slot)[lane];
+      }
+      reinterpret_cast<uint4*>(value_slot)[lane] = reinterpret_cast<const uint4*>(value)[lane];
+    }
+    __syncwarp();  // All lanes must finish saving the old key before normalization overwrites it.
+    normalize_head_row(key, ring.knorm, pos, key_slot);
+  } else {
+    if (pos >= W && undo_keys) {
+      undo_keys[undo_offset + lane] = key_slot[lane];
+      undo_values[undo_offset + lane] = value_slot[lane];
+    }
+    value_slot[lane] = value[lane];
+    __shared__ float sums[Threads];
+    normalize_row(key, ring.knorm, D, pos, key_slot, sums);
   }
-  value_ring[destination + lane] = values[source + lane];
-  __shared__ float sums[Threads];
-  normalize_row(keys + source, knorm, D, pos, key_ring + destination, sums);
 }
 
-__global__ void store_commit_fast(const Bf* keys, const Bf* values, const Bf* knorm, int kv_heads,
-                                  const int* position, const int* accepted, Bf* key_ring,
-                                  Bf* value_ring, Bf* undo_keys, Bf* undo_values) {
+template<bool Fast>
+__global__ void store_commit(const Bf* keys, const Bf* values, CommitRing ring, int kv_heads,
+                             const int* position, const int* accepted, Bf* undo_keys, Bf* undo_values) {
   const int row = blockIdx.x / kv_heads, head = blockIdx.x % kv_heads;
   if (row > *accepted) return;
   const int pos = *position + row;
   const int source = (row * kv_heads + head) * D;
-  const int destination = (pos % W * kv_heads + head) * D;
-  const int lane = threadIdx.x;
-  if (lane < D / VectorWidth) {
-    auto* key_slot = reinterpret_cast<uint4*>(key_ring + destination) + lane;
-    auto* value_slot = reinterpret_cast<uint4*>(value_ring + destination) + lane;
-    if (pos >= W) {
-      reinterpret_cast<uint4*>(undo_keys + source)[lane] = *key_slot;
-      reinterpret_cast<uint4*>(undo_values + source)[lane] = *value_slot;
-    }
-    *value_slot = reinterpret_cast<const uint4*>(values + source)[lane];
-  }
-  // Finish saving the old key before any lane stores the new key.
-  __syncwarp();
-  normalize_head_row(keys + source, knorm, pos, key_ring + destination);
+  store_commit_head<Fast>(keys + source, values + source, ring, (pos % W * kv_heads + head) * D,
+                          pos, undo_keys, undo_values, source);
+}
+
+template<bool Fast>
+__global__ void store_commit_all_fast(const Bf* kv, const __grid_constant__ CommitRings rings,
+                                      int heads, int start,
+                                      const int* device_start, const int* accepted, Bf* undo) {
+  const int row = blockIdx.x / heads, head = blockIdx.x % heads, layer = blockIdx.y;
+  if (accepted && row > *accepted) return;
+  const int pos = (device_start ? *device_start : start) + row;
+  const int width = heads * D;
+  const Bf* key = kv + (row * LayerCount + layer) * 2 * width + head * D;
+  Bf* old_keys = undo ? undo + layer * 2 * Block * width : nullptr;
+  store_commit_head<Fast>(key, key + width, rings.layer[layer], (pos % W * heads + head) * D, pos,
+                          old_keys, old_keys ? old_keys + Block * width : nullptr, row * width + head * D);
 }
 
 __global__ void undo_commit(Bf* keys, Bf* values, const Bf* undo_keys, const Bf* undo_values,
@@ -386,6 +408,59 @@ __global__ void normalize_hidden(const Bf* x, const Bf* weight, Bf* out) {
   __shared__ float warp_sums[Warps];
   const int offset = blockIdx.x * H;
   normalize_hidden_row<false>(x + offset, weight, out + offset, warp_sums);
+}
+
+// For M=8 dense::embed uses 64 threads, four FP32 partials per thread, and
+// a BF16 rounding boundary before the draft's own 128-thread RMSNorm.
+__global__ void embed_and_pre_norm(const int64_t* ids, const Bf* table, const float* embed_weight,
+                                   const Bf* pre_weight, Bf* x, Bf* normed) {
+  constexpr int EmbedThreads = 64, Loads = H / (4 * EmbedThreads);
+  static_assert(H % (4 * EmbedThreads) == 0 && Threads >= EmbedThreads);
+  __shared__ uint4 embedded[H / VectorWidth];
+  __shared__ float upper[Warp], inverse, warp_sums[Warps];
+  const int tid = threadIdx.x, row = blockIdx.x;
+  const auto* input = reinterpret_cast<const uint2*>(table + std::size_t(ids[row]) * H);
+  uint2 raw[Loads];
+  float sum = 0.f;
+  if (tid < EmbedThreads) {
+    float4 acc{};
+#pragma unroll
+    for (int i = 0; i < Loads; ++i) {
+      raw[i] = input[tid + i * EmbedThreads];
+      const float2 a = __bfloat1622float2(bf16_pair(raw[i].x)), b = __bfloat1622float2(bf16_pair(raw[i].y));
+      acc.x = __fadd_rn(acc.x, __fmul_rn(a.x, a.x));
+      acc.y = __fadd_rn(acc.y, __fmul_rn(a.y, a.y));
+      acc.z = __fadd_rn(acc.z, __fmul_rn(b.x, b.x));
+      acc.w = __fadd_rn(acc.w, __fmul_rn(b.y, b.y));
+    }
+    sum = __fadd_rn(__fadd_rn(__fadd_rn(acc.x, acc.y), acc.z), acc.w);
+    if (tid >= Warp) upper[tid - Warp] = sum;
+  }
+  __syncthreads();
+  if (tid < Warp) {
+    sum = __fadd_rn(sum, upper[tid]);
+#pragma unroll
+    for (int d = Warp / 2; d; d /= 2) sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, d));
+    if (!tid) inverse = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.f / H), 1e-6f));
+  }
+  __syncthreads();
+  if (tid < EmbedThreads) {
+#pragma unroll
+    for (int i = 0; i < Loads; ++i) {
+      const int col = tid + i * EmbedThreads;
+      const float4 w = reinterpret_cast<const float4*>(embed_weight)[col];
+      const float2 a = __bfloat1622float2(bf16_pair(raw[i].x)), b = __bfloat1622float2(bf16_pair(raw[i].y));
+      const uint2 value = make_uint2(
+          pair_bits(__floats2bfloat162_rn(__fmul_rn(__fmul_rn(a.x, inverse), w.x),
+                                          __fmul_rn(__fmul_rn(a.y, inverse), w.y))),
+          pair_bits(__floats2bfloat162_rn(__fmul_rn(__fmul_rn(b.x, inverse), w.z),
+                                          __fmul_rn(__fmul_rn(b.y, inverse), w.w))));
+      reinterpret_cast<uint2*>(x + row * H)[col] = value;
+      reinterpret_cast<uint2*>(embedded)[col] = value;
+    }
+  }
+  __syncthreads();
+  normalize_hidden_row<false>(reinterpret_cast<const Bf*>(embedded), pre_weight, normed + row * H, warp_sums);
 }
 
 __global__ void residual_conv_and_norm(const Bf* projection, const Bf* coeff, const Bf* base,
@@ -1017,7 +1092,10 @@ struct DFlash2::Impl {
   }
   std::vector<DeviceBuffer> buffers;
   kernels::draft::Bf16Gemm gemm;
-  std::array<DraftLayer, 5> layers;
+  std::array<DraftLayer, LayerCount> layers;
+  kernels::dense::Matrix all_commit_kv;
+  Bf* all_commit_kv_out = nullptr;
+  CommitRings commit_rings{};
   Linear fc, selector;
   Bf* padded_taps = nullptr;
   const Bf *hidden_norm = nullptr, *final_norm = nullptr, *pred = nullptr, *succ = nullptr;
@@ -1047,6 +1125,8 @@ struct DFlash2::Impl {
   const bool cumulative = std::getenv("INKLING_DFLASH2_CUMULATIVE_CONFIDENCE") != nullptr;
   const bool fused_selector = enabled_by_default("INGINE_DFLASH2_FUSED_SELECTOR");
   const bool fast_kernels = enabled_by_default("INGINE_DFLASH2_FAST_KERNELS");
+  bool direct_nvfp4 = false;
+  bool fused_embed = false;
   bool fused_head = false, small_head = false;
   bool dump_written = false;
   int dump_round = 0, proposal_round = 0;
@@ -1114,6 +1194,27 @@ struct DFlash2::Impl {
     return fused;
   }
 
+  void pack_commit_weights() {
+    const int rows = LayerCount * 2 * kv_dim;
+    auto* codes = allocate<uint8_t>(std::size_t(rows) * H);
+    auto* scales = allocate<float>(rows);
+    int offset = 0;
+    // QKV may already own the individual K/V views. Keep its proposal layout intact.
+    for (int i = 0; i < LayerCount; ++i) {
+      const auto& layer = layers[i];
+      commit_rings.layer[i] = {layer.keys, layer.values, layer.knorm};
+      for (const auto* part : {&layer.k, &layer.v}) {
+        CUDA_CHECK(cudaMemcpyAsync(codes + std::size_t(offset) * H, part->fp8.w, std::size_t(kv_dim) * H,
+                                   cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(scales + offset, part->fp8.scale, kv_dim * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, s));
+        offset += kv_dim;
+      }
+    }
+    all_commit_kv = {codes, scales, rows, H};
+    all_commit_kv_out = allocate(Block * rows);
+  }
+
   Impl(const std::filesystem::path& path, cudaStream_t stream, bool nvfp4,
        TpRuntime* tp_rt, int shard_size, int shard_rank)
       : s(stream),
@@ -1149,6 +1250,10 @@ struct DFlash2::Impl {
       throw std::invalid_argument("Choose either INKLING_DFLASH2_PRECISION or --draft-nvfp4");
     const bool hybrid = precision == "hybrid";
     const bool fused_proj = enabled_by_default("INGINE_DFLASH2_FUSED_PROJ");
+    const bool fp8_conv = !precision.empty() && dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_FP8_CONV_PROJ");
+    const bool shared_nvfp4 = dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_NVFP4_SHARED_SCALE");
+    direct_nvfp4 = dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_NVFP4_DIRECT_BF16");
+    fused_embed = fast_kernels && tp_size == 1 && dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_FUSED_EMBED");
     if (dump_dir.empty())
       device_position = allocate<int>(1);
     gqa = dflash2_gqa(tp_size);
@@ -1283,6 +1388,52 @@ struct DFlash2::Impl {
       }
       return layer;
     };
+    struct ProjectionPart {
+      const char* name;
+      int rows;
+      Linear& out;
+    };
+    auto projection_group = [&](const std::string& prefix, std::initializer_list<ProjectionPart> parts,
+                                bool common_scale) -> Linear {
+      if (!common_scale) {
+        for (const auto& part : parts)
+          part.out = linear(prefix + part.name, part.rows, H, true, ShardMode::RowSlice);
+        return {};
+      }
+      // Calibrate across full checkpoint matrices on every rank, then pack only local rows.
+      // FUSED_PROJ can switch launch layouts independently with exactly the same packed weights.
+      std::vector<DeviceBuffer> sources(parts.size());
+      float outer = 0.f;
+      int index = 0, rows = 0;
+      for (const auto& part : parts) {
+        const auto* weights = upload(prefix + part.name, {part.rows, H}, sources[index++]);
+        outer = std::max(outer, head::nvfp4_outer_scale(weights, std::size_t(part.rows) * H, s));
+        rows += part.rows / tp_size;
+      }
+      auto* codes = allocate<uint8_t>(std::size_t(rows) * (H / 2));
+      auto* scales = allocate<uint8_t>(std::size_t(rows) * (H / 16));
+      index = 0;
+      int offset = 0;
+      for (const auto& part : parts) {
+        const int local_rows = part.rows / tp_size;
+        const auto* weights = static_cast<const Bf*>(sources[index++].p) + std::size_t(tp_rank) * local_rows * H;
+        auto* local_codes = codes + std::size_t(offset) * (H / 2);
+        auto* local_scales = scales + std::size_t(offset) * (H / 16);
+        head::nvfp4_pack_rows(weights, local_rows, H, outer, local_codes, local_scales, s);
+        part.out.rows = local_rows;
+        part.out.cols = H;
+        part.out.packed = {local_codes, local_scales, outer, local_rows, 0};
+        offset += local_rows;
+      }
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      Linear group;
+      if (fused_proj) {
+        group.rows = rows;
+        group.cols = H;
+        group.packed = {codes, scales, outer, rows, 0};
+      }
+      return group;
+    };
     fc = linear("fc.weight", H, 4 * H);
     if (!precision.empty()) {
       auto* codes = allocate<uint8_t>(std::size_t(H) * 4 * H);
@@ -1305,7 +1456,7 @@ struct DFlash2::Impl {
       const std::string prefix = "layers." + std::to_string(i) + ".";
       auto conv = [&](const std::string& name) {
         return Conv{load(prefix + name + ".base_kernel", {2, 2, H}),
-                    linear(prefix + name + ".kernel_projection.weight", Coefficients, H)};
+                    linear(prefix + name + ".kernel_projection.weight", Coefficients, H, fp8_conv)};
       };
       l.pre = load(prefix + "input_layernorm.weight", {H});
       l.post = load(prefix + "post_attention_layernorm.weight", {H});
@@ -1313,16 +1464,15 @@ struct DFlash2::Impl {
       l.knorm = load(prefix + "self_attn.k_norm.weight", {D});
       l.attention = conv("attention_conv");
       l.mlp = conv("mlp_conv");
-      l.q = linear(prefix + "self_attn.q_proj.weight", Q, H, true, ShardMode::RowSlice);
-      l.k = linear(prefix + "self_attn.k_proj.weight", KV, H, true, ShardMode::RowSlice);
-      l.v = linear(prefix + "self_attn.v_proj.weight", KV, H, true, ShardMode::RowSlice);
+      l.qkv = projection_group(prefix, {{"self_attn.q_proj.weight", Q, l.q}, {"self_attn.k_proj.weight", KV, l.k},
+                                        {"self_attn.v_proj.weight", KV, l.v}}, shared_nvfp4 && nvfp4);
+      l.gate_up = projection_group(prefix, {{"mlp.gate_proj.weight", I, l.gate}, {"mlp.up_proj.weight", I, l.up}},
+                                   shared_nvfp4 && (nvfp4 || hybrid));
       l.o = linear(prefix + "self_attn.o_proj.weight", H, Q, true, ShardMode::ColSlice);
-      l.gate = linear(prefix + "mlp.gate_proj.weight", I, H, true, ShardMode::RowSlice);
-      l.up = linear(prefix + "mlp.up_proj.weight", I, H, true, ShardMode::RowSlice);
       l.down = linear(prefix + "mlp.down_proj.weight", H, I, true, ShardMode::ColSlice);
       if (fused_proj) {
-        l.qkv = concatenate_rows({&l.q, &l.k, &l.v});
-        l.gate_up = concatenate_rows({&l.gate, &l.up});
+        if (!l.qkv.rows) l.qkv = concatenate_rows({&l.q, &l.k, &l.v});
+        if (!l.gate_up.rows) l.gate_up = concatenate_rows({&l.gate, &l.up});
         if (l.qkv.rows && !qkv) qkv = allocate(Block * l.qkv.rows);
         if (l.gate_up.rows && !gate_up) gate_up = allocate(Block * l.gate_up.rows);
         if (l.qkv.packed.codes) fp4_width = std::max(fp4_width, l.qkv.rows);
@@ -1332,6 +1482,8 @@ struct DFlash2::Impl {
       l.keys = allocate(W * kv_dim);
       l.values = allocate(W * kv_dim);
     }
+    if (fc.fp8.w && dump_dir.empty() && enabled_by_default("INGINE_DFLASH2_FUSED_COMMIT"))
+      pack_commit_weights();
     ctx = allocate(CommitBatch * H);
     commit_k = allocate(CommitBatch * kv_dim);
     commit_v = allocate(CommitBatch * kv_dim);
@@ -1350,7 +1502,7 @@ struct DFlash2::Impl {
     gate = allocate(Block * i_dim);
     if (separate_gate_up) up = allocate(Block * i_dim);
     if (tp_size == 2) partial_f32 = allocate<float>(Block * H);
-    fp4_scratch = (nvfp4 || hybrid) ? allocate<float>(Block * fp4_width) : nullptr;
+    fp4_scratch = (nvfp4 || hybrid) && !direct_nvfp4 ? allocate<float>(Block * fp4_width) : nullptr;
     if (tp_rank == 0) {
       projected = allocate(Proposals * Rank);
       if (!fused_selector || !dump_dir.empty())
@@ -1383,6 +1535,10 @@ struct DFlash2::Impl {
     } else {
       for (int first = 0; first < n; first += Block) {
         const int rows = std::min(Block, n - first);
+        if (direct_nvfp4) {
+          head::project_nvfp4_bf16(input + first * w.cols, rows, w.cols, w.packed, out + first * w.rows, s);
+          continue;
+        }
         head::project_nvfp4(input + first * w.cols, rows, w.cols, w.packed, fp4_scratch, s);
         const int elements = rows * w.rows;
         convert<<<(elements + Threads - 1) / Threads, Threads, 0, s>>>(
@@ -1417,6 +1573,17 @@ struct DFlash2::Impl {
       normalize<<<rows * heads, Threads, 0, s>>>(input, weight, D, heads, pos, out, ring, position);
   }
 
+  void project_and_store_commit(int rows, int start, const int* device_start, const int* accepted, Bf* old) {
+    kernels::dense::dflash2_fp8(ctx, all_commit_kv, all_commit_kv_out, s);
+    const dim3 grid(rows * kv_heads, LayerCount);
+    if (fast_kernels)
+      store_commit_all_fast<true><<<grid, Warp, 0, s>>>(all_commit_kv_out, commit_rings, kv_heads,
+                                                       start, device_start, accepted, old);
+    else
+      store_commit_all_fast<false><<<grid, Threads, 0, s>>>(all_commit_kv_out, commit_rings, kv_heads,
+                                                          start, device_start, accepted, old);
+  }
+
   void commit(const Bf* taps, int n, int start, bool decode) {
     if (start != length || n < 0)
       throw std::invalid_argument("DFlash2 commit must append to the committed context");
@@ -1441,6 +1608,10 @@ struct DFlash2::Impl {
         gemm.run(taps + std::size_t(first) * 4 * H, count, fc.bf16, H, 4 * H, ctx, s);
       }
       hidden_norm_rows(ctx, hidden_norm, projected_rows, ctx);
+      if (decode_fp8 && all_commit_kv.w) {
+        project_and_store_commit(count, pos, nullptr, nullptr, nullptr);
+        continue;
+      }
       for (const auto& l : layers) {
         linear(ctx, projected_rows, l.k, commit_k);
         linear(ctx, projected_rows, l.v, commit_v);
@@ -1468,16 +1639,21 @@ struct DFlash2::Impl {
     else
       gemm.run(commit_taps, rows, fc.bf16, H, 4 * H, ctx, s);
     hidden_norm_rows(ctx, hidden_norm, rows, ctx);
+    if (all_commit_kv.w) {
+      project_and_store_commit(rows, 0, device_position, round.accepted, undo);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
     for (int i = 0; i < int(layers.size()); ++i) {
       const auto& l = layers[i];
       linear(ctx, rows, l.k, commit_k);
       linear(ctx, rows, l.v, commit_v);
       if (fast_kernels) {
-        store_commit_fast<<<rows * kv_heads, Warp, 0, s>>>(commit_k, commit_v, l.knorm, kv_heads,
-            device_position, round.accepted, l.keys, l.values, undo_keys(i), undo_values(i));
+        store_commit<true><<<rows * kv_heads, Warp, 0, s>>>(commit_k, commit_v, {l.keys, l.values, l.knorm}, kv_heads,
+            device_position, round.accepted, undo_keys(i), undo_values(i));
       } else {
-        store_commit<<<rows * kv_heads, Threads, 0, s>>>(commit_k, commit_v, l.knorm, kv_heads,
-            device_position, round.accepted, l.keys, l.values, undo_keys(i), undo_values(i));
+        store_commit<false><<<rows * kv_heads, Threads, 0, s>>>(commit_k, commit_v, {l.keys, l.values, l.knorm}, kv_heads,
+            device_position, round.accepted, undo_keys(i), undo_values(i));
       }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1544,9 +1720,11 @@ struct DFlash2::Impl {
       throw std::invalid_argument("DFlash2 requires target embeddings");
     embed = weight;
     embed_norm = norm;
-    embeddings = allocate(Block * H);
+    if (!fused_embed) {
+      embeddings = allocate(Block * H);
+      embed_output = allocate<float>(Block * H);
+    }
     ids = allocate<int64_t>(Block);
-    embed_output = allocate<float>(Block * H);
     anchor_dev = allocate<int>(1);
   }
 
@@ -1727,13 +1905,15 @@ struct DFlash2::Impl {
     return tokens;
   }
 
-  const Bf* forward(const Bf* embeds, const int* position = nullptr, int splits = -1, bool may_be_short = false) {
+  const Bf* forward(const Bf* embeds, const int* position = nullptr, int splits = -1,
+                    bool may_be_short = false, bool first_pre_normalized = false) {
     if (splits < 0) splits = attention_splits(length);
     const bool to_f32 = tp_size == 2 && shard_fp32;
     const bool fuse_norm = fuse_residual_norm();
-    CUDA_CHECK(cudaMemcpyAsync(x, embeds, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
+    if (embeds != x)
+      CUDA_CHECK(cudaMemcpyAsync(x, embeds, Block * H * sizeof(Bf), cudaMemcpyDeviceToDevice, s));
     for (int i = 0; i < int(layers.size()); ++i) {
-      layer_attn_partial(i, splits, position, to_f32, may_be_short, fuse_norm && i > 0);
+      layer_attn_partial(i, splits, position, to_f32, may_be_short, i == 0 ? first_pre_normalized : fuse_norm);
       if (tp_size == 2) reduce_partial(1u + 2u * i, to_f32);
       layer_mlp_partial(i, to_f32);
       if (tp_size == 2) reduce_partial(2u + 2u * i, to_f32);
@@ -1997,10 +2177,14 @@ void DFlash2::launch_proposal(int max_position, bool may_be_short) {
   const int splits = Impl::attention_splits(max_position);
   auto launch = [&](const int* position) {
     d.profile.begin(DraftProfile::Embedding);
-    kernels::dense::embed(d.ids, Block, d.embed, d.embed_norm, d.embed_output, false, d.s);
-    convert<<<Block * H / Threads, Threads, 0, d.s>>>(d.embed_output, d.embeddings, Block * H);
+    if (d.fused_embed) {
+      embed_and_pre_norm<<<Block, Threads, 0, d.s>>>(d.ids, d.embed, d.embed_norm, d.layers.front().pre, d.x, d.normed);
+    } else {
+      kernels::dense::embed(d.ids, Block, d.embed, d.embed_norm, d.embed_output, false, d.s);
+      convert<<<Block * H / Threads, Threads, 0, d.s>>>(d.embed_output, d.embeddings, Block * H);
+    }
     d.profile.end();
-    const auto* hidden = d.forward(d.embeddings, position, splits, may_be_short);
+    const auto* hidden = d.forward(d.fused_embed ? d.x : d.embeddings, position, splits, may_be_short, d.fused_embed);
     if (in_graph_sharded_head) {
       // Replicated hidden state across both ranks: skip hidden broadcast and capture the sharded
       // head + candidate allgather (+ rank-0 selector) right inside the CUDA graph.
@@ -2270,7 +2454,7 @@ const Bf* DFlash2::forward_pair(DFlash2& rank0, DFlash2& rank1, const Bf* embedd
 
 const int* DFlash2::propose_pair(DFlash2& rank0, DFlash2& rank1, int anchor, bool fp32_reduce) {
   auto& d0 = *rank0.impl_;
-  if (!d0.embed || !d0.target_head.codes || anchor < 0 || anchor >= d0.target_head.rows)
+  if (d0.tp_size != 2 || !d0.embed || !d0.target_head.codes || anchor < 0 || anchor >= d0.target_head.rows)
     throw std::invalid_argument("propose_pair requires rank0 with full bound head and valid anchor");
   input_ids<<<1, Block, 0, d0.s>>>(d0.ids, d0.anchor_dev, anchor, nullptr, d0.length, nullptr, 0.f, nullptr, 0);
   kernels::dense::embed(d0.ids, Block, d0.embed, d0.embed_norm, d0.embed_output, false, d0.s);

@@ -33,6 +33,8 @@ void nvfp4_pack_rows(const __nv_bfloat16* weights, int rows, int cols, float out
 void gemv_nvfp4(const __nv_bfloat16* x, int cols, Nvfp4Matrix w, float* out, cudaStream_t stream);
 
 void project_nvfp4(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w, float* out, cudaStream_t stream);
+void project_nvfp4_bf16(const __nv_bfloat16* x, int M, int cols, Nvfp4Matrix w,
+                        __nv_bfloat16* out, cudaStream_t stream);
 
 // BF16-rounded top-16 for 1..8 tokens, with ties ordered by ascending ID.
 // Mapped IDs are global; otherwise the output ID is w.v_begin + row.

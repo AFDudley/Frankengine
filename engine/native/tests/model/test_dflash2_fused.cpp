@@ -43,7 +43,7 @@ struct Inputs {
   DeviceBuffer codes{HeadRows * H / 2}, scales{HeadRows * H / 16};
   DeviceBuffer embed{std::size_t(DFlash2::mask_token + 1) * H * sizeof(Bf)}, norms{H * sizeof(float)};
   DeviceBuffer embeddings{DFlash2::block * H * sizeof(Bf)};
-  DeviceBuffer taps{(LongPrompt + DecodeRows) * 4 * H * sizeof(Bf)};
+  DeviceBuffer taps{(LongPrompt + DFlash2::block) * 4 * H * sizeof(Bf)};
   kh::Nvfp4Matrix head;
 
   explicit Inputs(cudaStream_t stream) {
@@ -69,7 +69,8 @@ struct Inputs {
     embeddings.copy_from_host(rows.data(), embeddings.bytes);
     embed.copy_from_host(rows.data(), 3 * H * sizeof(Bf));
     embed.copy_from_host(rows.data() + 3 * H, H * sizeof(Bf), std::size_t(DFlash2::mask_token) * H * sizeof(Bf));
-    std::vector<float> norm(H, 1.f);
+    std::vector<float> norm(H);
+    for (int i = 0; i < H; ++i) norm[i] = 0.7f + (i % 37) * 0.013f;
     norms.copy_from_host(norm.data(), norms.bytes);
     std::vector<Bf> context(taps.bytes / sizeof(Bf));
     for (auto& x : context) x = float_to_bf16(float(rng.uniform(-0.12, 0.12)));
@@ -149,7 +150,7 @@ void sharded_selector_parity(DFlash2& draft, const Inputs& in, cudaStream_t stre
 }
 
 void wrapped_advance_parity(DFlash2& draft, const Inputs& in, cudaStream_t stream) {
-  constexpr int Position = 2050, Width = DFlash2::block;
+  constexpr int Position = 2047, Width = DFlash2::block;
   constexpr int Next = 2;
   constexpr float Temperature = 0.83f;
   constexpr std::uint64_t Seed = 97;
@@ -165,6 +166,9 @@ void wrapped_advance_parity(DFlash2& draft, const Inputs& in, cudaStream_t strea
   draft.commit(taps, DecodeRows, Position, true);
   const auto want = copy_device<int>(draft.propose(Next, Temperature, Seed), G, stream);
   const auto want_conf = copy_device<float>(draft.confidence(), G, stream);
+  draft.save_checkpoint(ring.p);
+  const auto want_ring = copy_device<std::uint16_t>(ring.p, ring.bytes / sizeof(std::uint16_t), stream);
+  draft.adopt_checkpoint(Position);
   draft.restore_checkpoint(prefix.p, Position);
 
   DeviceBuffer control(3 * sizeof(int));
@@ -187,6 +191,9 @@ void wrapped_advance_parity(DFlash2& draft, const Inputs& in, cudaStream_t strea
     INGINE_CHECK(draft.length() == Position + DecodeRows);
     INGINE_CHECK(copy_device<int>(draft.tokens_device(), G, stream) == want);
     INGINE_CHECK(copy_device<float>(draft.confidence(), G, stream) == want_conf);
+    draft.save_checkpoint(ring.p);
+    INGINE_CHECK(copy_device<std::uint16_t>(ring.p, ring.bytes / sizeof(std::uint16_t), stream) == want_ring);
+    draft.adopt_checkpoint(Position);
   }
   draft.restore_checkpoint(prefix.p, Position);
   {
@@ -206,8 +213,23 @@ void wrapped_advance_parity(DFlash2& draft, const Inputs& in, cudaStream_t strea
   }
 }
 
+// Check only initialized slots in every K and V plane of the serialized checkpoint.
+std::vector<std::uint16_t> committed_rows(DFlash2& draft, int start, int count, cudaStream_t stream) {
+  constexpr int Planes = 10;
+  const int width = 1024 / draft.tp_size();
+  DeviceBuffer checkpoint(draft.checkpoint_bytes());
+  draft.save_checkpoint(checkpoint.p);
+  std::vector<std::uint16_t> rows(Planes * count * width);
+  const auto* first = static_cast<const std::uint16_t*>(checkpoint.p) + start * width;
+  const auto bytes = count * width * sizeof(std::uint16_t);
+  INGINE_TEST_CUDA(cudaMemcpy2DAsync(rows.data(), bytes, first, checkpoint.bytes / Planes,
+                                     bytes, Planes, cudaMemcpyDeviceToHost, stream));
+  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  return rows;
+}
+
 struct Outcome {
-  std::vector<std::uint16_t> hidden;
+  std::vector<std::uint16_t> hidden, proposal_hidden, committed;
   std::vector<int> tokens;
   std::vector<float> confidence;
   bool operator==(const Outcome&) const = default;
@@ -215,9 +237,14 @@ struct Outcome {
 
 std::vector<Outcome> collect(const std::filesystem::path& checkpoint, const Inputs& in, cudaStream_t stream,
                              int tp, bool nvfp4, bool fused, bool small = false) {
-  INGINE_CHECK(setenv("INGINE_DFLASH2_FUSED_PROJ", fused ? "1" : "0", 1) == 0);
-  INGINE_CHECK(setenv("INGINE_DFLASH2_FUSED_HEAD", fused ? "1" : "0", 1) == 0);
-  INGINE_CHECK(setenv("INGINE_DFLASH2_GEMV_TOPK", small ? "1" : "0", 1) == 0);
+  // Compare bit-preserving execution changes at fixed draft quantization.
+  const char* optimized = fused || small ? "1" : "0";
+  const ScopedEnv commit("INGINE_DFLASH2_FUSED_COMMIT", optimized);
+  const ScopedEnv direct("INGINE_DFLASH2_NVFP4_DIRECT_BF16", optimized);
+  const ScopedEnv embed("INGINE_DFLASH2_FUSED_EMBED", optimized);
+  const ScopedEnv proj("INGINE_DFLASH2_FUSED_PROJ", fused ? "1" : "0");
+  const ScopedEnv head("INGINE_DFLASH2_FUSED_HEAD", fused ? "1" : "0");
+  const ScopedEnv topk("INGINE_DFLASH2_GEMV_TOPK", small ? "1" : "0");
   DFlash2 rank0(checkpoint, stream, nvfp4, nullptr, tp, 0);
   rank0.bind_head(in.head, static_cast<const Bf*>(in.embed.p), static_cast<const float*>(in.norms.p));
   std::unique_ptr<DFlash2> rank1;
@@ -226,18 +253,23 @@ std::vector<Outcome> collect(const std::filesystem::path& checkpoint, const Inpu
   const auto* embeddings = static_cast<const Bf*>(in.embeddings.p);
   std::vector<Outcome> outcomes;
   for (int prefill : {3, LongPrompt}) {
+    const int count = prefill == 3 ? DFlash2::block : DecodeRows;
+    std::vector<std::uint16_t> committed;
     for (auto* rank : {&rank0, rank1.get()}) {
       if (!rank) continue;
       rank->reset();
       rank->commit(taps, prefill, 0);
-      rank->commit(taps + prefill * 4 * H, DecodeRows, prefill, true);
+      rank->commit(taps + prefill * 4 * H, count, prefill, true);
+      const auto rows = committed_rows(*rank, prefill, count, stream);
+      committed.insert(committed.end(), rows.begin(), rows.end());
     }
     const auto* hidden = rank1 ? DFlash2::forward_pair(rank0, *rank1, embeddings, true) : rank0.forward(embeddings);
     auto hidden_bits = copy_device<std::uint16_t>(hidden, G * H, stream);
     for (int anchor : {1, 2}) {
       const auto* greedy = rank1 ? DFlash2::propose_pair(rank0, *rank1, anchor, true) : rank0.propose(anchor);
-      outcomes.push_back({hidden_bits, copy_device<int>(greedy, G, stream),
-                          copy_device<float>(rank0.confidence(), G, stream)});
+      // forward() and propose() publish their hidden rows in the same stable device buffer.
+      outcomes.push_back({hidden_bits, copy_device<std::uint16_t>(hidden, G * H, stream), committed,
+                          copy_device<int>(greedy, G, stream), copy_device<float>(rank0.confidence(), G, stream)});
     }
     if (!rank1) {
       constexpr std::uint64_t seed = 0xd9119873aa502638ull;
@@ -344,12 +376,13 @@ struct GenerationRuns {
 
 std::vector<GenerationRuns> generate(const std::filesystem::path& target, const std::filesystem::path& draft,
                                  bool device, bool audit = false, bool adaptive = false,
-                                 std::initializer_list<float> temperatures = {0.f, 0.83f}) {
+                                 std::initializer_list<float> temperatures = {0.f, 0.83f}, bool nvfp4 = false) {
   const ScopedEnv loop("INGINE_DFLASH2_DEVICE_LOOP", device ? "1" : "0");
   RuntimeOptions options;
   options.model_dir = target;
   options.dflash2_dir = draft;
   options.draft_type = "dflash2";
+  options.draft_nvfp4 = nvfp4;
   options.spec = options.head_nvfp4 = options.kv_fp8 = true;
   options.spec_widths = SpecWidths::Fine;
   options.spec_audit = audit;
@@ -435,6 +468,13 @@ void device_loop_parity(const std::filesystem::path& checkpoint) {
     return;
   }
   const ScopedEnv precision("INKLING_DFLASH2_PRECISION", "fp8");
+  const ScopedEnv fused_proj("INGINE_DFLASH2_FUSED_PROJ", "1");
+  const ScopedEnv fused_commit("INGINE_DFLASH2_FUSED_COMMIT", "1");
+  const ScopedEnv fp8_conv("INGINE_DFLASH2_FP8_CONV_PROJ", "1");
+  const ScopedEnv direct_bf16("INGINE_DFLASH2_NVFP4_DIRECT_BF16", "1");
+  const ScopedEnv shared_scale("INGINE_DFLASH2_NVFP4_SHARED_SCALE", "1");
+  const ScopedEnv fused_embed("INGINE_DFLASH2_FUSED_EMBED", "1");
+  const ScopedEnv fast_kernels("INGINE_DFLASH2_FAST_KERNELS", "1");
   const ScopedEnv fused_head("INGINE_DFLASH2_FUSED_HEAD", "0");
   const ScopedEnv gemv_topk("INGINE_DFLASH2_GEMV_TOPK", "1");
   const ScopedEnv exact_reject("INGINE_DFLASH2_EXACT_REJECT", "1");
@@ -442,6 +482,18 @@ void device_loop_parity(const std::filesystem::path& checkpoint) {
   const ScopedEnv sampled("INGINE_DFLASH2_SAMPLED", "1");
   const ScopedEnv shortlist("INGINE_DFLASH2_SHORTLIST", "8192");
   const auto host = generate(target, checkpoint, false);
+  {
+    // Requantizing the convolution can change draft tokens and acceptance. Compare all emitted
+    // greedy tokens to the BF16-convolution control, independently of round boundaries.
+    const ScopedEnv legacy_conv("INGINE_DFLASH2_FP8_CONV_PROJ", "0");
+    const auto baseline = generate(target, checkpoint, false, false, false, {0.f});
+    INGINE_CHECK(baseline.front().full.tokens == host.front().full.tokens);
+  }
+  {
+    const ScopedEnv no_precision_override("INKLING_DFLASH2_PRECISION");
+    const auto packed = generate(target, checkpoint, true, false, false, {0.f}, true);
+    INGINE_CHECK(packed.front().full.tokens == host.front().full.tokens);
+  }
   const auto device = generate(target, checkpoint, true);
   INGINE_CHECK(host == device);
   const auto audited = generate(target, checkpoint, true, true);
@@ -470,10 +522,11 @@ void device_loop_parity(const std::filesystem::path& checkpoint) {
 }  // namespace
 
 void fast_kernels_crossing_parity(const std::filesystem::path& checkpoint, const Inputs& in, cudaStream_t stream) {
-  INGINE_CHECK(setenv("INKLING_DFLASH2_PRECISION", "fp8", 1) == 0);
-  INGINE_CHECK(setenv("INGINE_DFLASH2_FUSED_PROJ", "1", 1) == 0);
-  INGINE_CHECK(setenv("INGINE_DFLASH2_FUSED_HEAD", "0", 1) == 0);
-  INGINE_CHECK(setenv("INGINE_DFLASH2_GEMV_TOPK", "0", 1) == 0);
+  const ScopedEnv precision("INKLING_DFLASH2_PRECISION", "fp8");
+  const ScopedEnv fused_proj("INGINE_DFLASH2_FUSED_PROJ", "1");
+  const ScopedEnv fused_head("INGINE_DFLASH2_FUSED_HEAD", "0");
+  const ScopedEnv gemv_topk("INGINE_DFLASH2_GEMV_TOPK", "0");
+  const ScopedEnv fast_restore("INGINE_DFLASH2_FAST_KERNELS");
   const auto* taps = static_cast<const Bf*>(in.taps.p);
   const auto* embeddings = static_cast<const Bf*>(in.embeddings.p);
   auto bf16_to_f32 = [](std::uint16_t bits) {
