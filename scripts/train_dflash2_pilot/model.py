@@ -13,6 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 HIDDEN = 2304
+INTERMEDIATE = 6912
 NUM_TAPS = 4
 BLOCK = 8
 GAMMA = BLOCK - 1
@@ -92,44 +93,61 @@ def rope(x, positions):
     return (x.float() * angles.cos() + rotated * angles.sin()).to(x.dtype)
 
 
+def attention_geometry(ctx_mask, ctx_positions, block_positions, window):
+    positions = torch.cat((ctx_positions, block_positions), dim=-1)
+    key_valid = F.pad(ctx_mask, (0, block_positions.shape[-1]), value=True)
+    visible = (positions[:, None] > block_positions[:, :, None] - window) & key_valid[:, None]
+    return positions, visible, key_valid
+
+
 class DynamicConv(nn.Module):
-    def __init__(self, **factory):
+    def __init__(self, *, hidden_dim=HIDDEN, **factory):
         super().__init__()
-        self.base_kernel = nn.Parameter(torch.zeros(2, 2, HIDDEN, **factory))
-        self.kernel_projection = nn.Linear(HIDDEN, 4 * (HIDDEN // 16), bias=False, **factory)
+        self.groups = hidden_dim // 16
+        self.base_kernel = nn.Parameter(torch.zeros(2, 2, hidden_dim, **factory))
+        self.kernel_projection = nn.Linear(hidden_dim, 4 * self.groups, bias=False, **factory)
 
     def prepare(self, x):
-        delta = linear(x, self.kernel_projection).unflatten(-1, (2, 2, HIDDEN // 16))
+        delta = linear(x, self.kernel_projection).unflatten(-1, (2, 2, self.groups))
         base = self.base_kernel.to(x.dtype)
         return self.apply_kernel(x, delta[:, :, 0], base[0]), delta[:, :, 1], base[1]
 
     @staticmethod
     def apply_kernel(x, coefficients, base):
-        blocks = x.unflatten(-1, (HIDDEN // 16, 16))
+        blocks = x.unflatten(-1, (-1, 16))
         shifted = F.pad(blocks[:, :-1], (0, 0, 0, 0, 1, 0))
-        kernel = base.unflatten(-1, (HIDDEN // 16, 16)) + coefficients.unsqueeze(-1)
+        kernel = base.unflatten(-1, (-1, 16)) + coefficients.unsqueeze(-1)
         return (kernel[:, :, 0] * blocks + kernel[:, :, 1] * shifted).flatten(-2)
 
 
 class Attention(nn.Module):
-    def __init__(self, **factory):
+    def __init__(self, *, hidden_dim=HIDDEN, **factory):
         super().__init__()
-        self.q_proj = nn.Linear(HIDDEN, QUERY_HEADS * HEAD_DIM, bias=False, **factory)
-        self.k_proj = nn.Linear(HIDDEN, KV_HEADS * HEAD_DIM, bias=False, **factory)
-        self.v_proj = nn.Linear(HIDDEN, KV_HEADS * HEAD_DIM, bias=False, **factory)
-        self.o_proj = nn.Linear(QUERY_HEADS * HEAD_DIM, HIDDEN, bias=False, **factory)
+        self.q_proj = nn.Linear(hidden_dim, QUERY_HEADS * HEAD_DIM, bias=False, **factory)
+        self.k_proj = nn.Linear(hidden_dim, KV_HEADS * HEAD_DIM, bias=False, **factory)
+        self.v_proj = nn.Linear(hidden_dim, KV_HEADS * HEAD_DIM, bias=False, **factory)
+        self.o_proj = nn.Linear(QUERY_HEADS * HEAD_DIM, hidden_dim, bias=False, **factory)
         self.q_norm = RMSNorm(HEAD_DIM, **factory)
         self.k_norm = RMSNorm(HEAD_DIM, **factory)
 
-    def forward(self, x, ctx, positions, block_positions, visible, key_valid):
+    def project_kv(self, x, positions):
+        k = linear(x, self.k_proj).unflatten(-1, (KV_HEADS, HEAD_DIM))
+        v = linear(x, self.v_proj).unflatten(-1, (KV_HEADS, HEAD_DIM))
+        return rope(self.k_norm(k), positions), v
+
+    def forward(self, x, ctx, positions, block_positions, visible, key_valid, *, context_kv=None):
         q = linear(x, self.q_proj).unflatten(-1, (QUERY_HEADS, HEAD_DIM))
-        kv_input = torch.cat((ctx, x), dim=1)
-        k = linear(kv_input, self.k_proj).unflatten(-1, (KV_HEADS, HEAD_DIM))
-        v = linear(kv_input, self.v_proj).unflatten(-1, (KV_HEADS, HEAD_DIM))
+        if context_kv is None:
+            k, v = self.project_kv(torch.cat((ctx, x), dim=1), positions)
+        else:
+            k_ctx, v_ctx = context_kv
+            k_x, v_x = self.project_kv(x, block_positions)
+            k = torch.cat((k_ctx, k_x), dim=1)
+            v = torch.cat((v_ctx, v_x), dim=1)
 
         q = rope(self.q_norm(q), block_positions).transpose(1, 2).float()
         group_size = QUERY_HEADS // KV_HEADS
-        k = rope(self.k_norm(k), positions).transpose(1, 2).repeat_interleave(group_size, dim=1).float()
+        k = k.transpose(1, 2).repeat_interleave(group_size, dim=1).float()
         v = v.transpose(1, 2).repeat_interleave(group_size, dim=1).float()
         if x.device.type == "cpu":
             # The CPU oracle reduces over the unpadded key dimension. Keeping that
@@ -149,12 +167,11 @@ class Attention(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, **factory):
+    def __init__(self, *, hidden_dim=HIDDEN, intermediate_dim=INTERMEDIATE, **factory):
         super().__init__()
-        width = 6912
-        self.gate_proj = nn.Linear(HIDDEN, width, bias=False, **factory)
-        self.up_proj = nn.Linear(HIDDEN, width, bias=False, **factory)
-        self.down_proj = nn.Linear(width, HIDDEN, bias=False, **factory)
+        self.gate_proj = nn.Linear(hidden_dim, intermediate_dim, bias=False, **factory)
+        self.up_proj = nn.Linear(hidden_dim, intermediate_dim, bias=False, **factory)
+        self.down_proj = nn.Linear(intermediate_dim, hidden_dim, bias=False, **factory)
 
     def forward(self, x):
         activated = F.silu(linear(x, self.gate_proj)) * linear(x, self.up_proj)
@@ -162,27 +179,27 @@ class MLP(nn.Module):
 
 
 class DraftLayer(nn.Module):
-    def __init__(self, **factory):
+    def __init__(self, *, hidden_dim=HIDDEN, intermediate_dim=INTERMEDIATE, **factory):
         super().__init__()
-        self.input_layernorm = RMSNorm(HIDDEN, **factory)
-        self.attention_conv = DynamicConv(**factory)
-        self.self_attn = Attention(**factory)
-        self.post_attention_layernorm = RMSNorm(HIDDEN, **factory)
-        self.mlp_conv = DynamicConv(**factory)
-        self.mlp = MLP(**factory)
+        self.input_layernorm = RMSNorm(hidden_dim, **factory)
+        self.attention_conv = DynamicConv(hidden_dim=hidden_dim, **factory)
+        self.self_attn = Attention(hidden_dim=hidden_dim, **factory)
+        self.post_attention_layernorm = RMSNorm(hidden_dim, **factory)
+        self.mlp_conv = DynamicConv(hidden_dim=hidden_dim, **factory)
+        self.mlp = MLP(hidden_dim=hidden_dim, intermediate_dim=intermediate_dim, **factory)
 
-    def forward(self, x, ctx, positions, block_positions, visible, key_valid):
+    def forward(self, x, ctx, positions, block_positions, visible, key_valid, *, context_kv=None):
         h, delta, base = self.attention_conv.prepare(self.input_layernorm(x))
-        attn = self.self_attn(h, ctx, positions, block_positions, visible, key_valid)
+        attn = self.self_attn(h, ctx, positions, block_positions, visible, key_valid, context_kv=context_kv)
         x = x + self.attention_conv.apply_kernel(attn, delta, base)
         h, delta, base = self.mlp_conv.prepare(self.post_attention_layernorm(x))
         return x + self.mlp_conv.apply_kernel(self.mlp(h), delta, base)
 
 
 class CandidateSelector(nn.Module):
-    def __init__(self, **factory):
+    def __init__(self, *, hidden_dim=HIDDEN, **factory):
         super().__init__()
-        self.hidden_projection = nn.Linear(HIDDEN, RANK, bias=False, **factory)
+        self.hidden_projection = nn.Linear(hidden_dim, RANK, bias=False, **factory)
         self.predecessor_codebook = nn.Parameter(torch.empty(VOCAB, RANK, **factory))
         self.successor_codebook = nn.Parameter(torch.empty(VOCAB, RANK, **factory))
         for codebook in (self.predecessor_codebook, self.successor_codebook):
@@ -192,20 +209,30 @@ class CandidateSelector(nn.Module):
         projected = linear(hidden, self.hidden_projection)
         pred = self.predecessor_codebook[pred_ids].to(hidden.dtype)
         succ = self.successor_codebook[ids].to(hidden.dtype)
-        # pred_ids [B, 7, P], where P=1 for a reached prefix or 16 for the full lattice.
+        # pred_ids [B, gamma, P], where P=1 for a reached prefix or 16 for the full lattice.
         corrections = (pred * projected.unsqueeze(-2)) @ succ.transpose(-1, -2)
         return softcap(values.unsqueeze(-2) + corrections.float())
 
 
-class DFlash2DraftModel(nn.Module):
+class DraftModel(nn.Module):
+    def score_selector_reached(self, hidden, unary, pred_ids, top_k=TOP_K):
+        """Return candidate ids and [B, gamma, top_k] scores on the actual predecessor path."""
+        values, ids = unary.topk(top_k, dim=-1)
+        scores = self.candidate_selector(hidden, values, ids, pred_ids.unsqueeze(-1)).squeeze(-2)
+        return ids, scores
+
+
+class DFlash2DraftModel(DraftModel):
     def __init__(self, device=None, dtype=torch.bfloat16):
         super().__init__()
         factory = {"device": device, "dtype": dtype}
         self.fc = nn.Linear(NUM_TAPS * HIDDEN, HIDDEN, bias=False, **factory)
         self.hidden_norm = RMSNorm(HIDDEN, **factory)
         self.norm = RMSNorm(HIDDEN, **factory)
-        self.layers = nn.ModuleList(DraftLayer(**factory) for _ in range(5))
-        self.candidate_selector = CandidateSelector(**factory)
+        self.layers = nn.ModuleList(
+            DraftLayer(hidden_dim=HIDDEN, intermediate_dim=INTERMEDIATE, **factory) for _ in range(5)
+        )
+        self.candidate_selector = CandidateSelector(hidden_dim=HIDDEN, **factory)
 
     @classmethod
     def from_checkpoint(cls, model_dir, device="cpu"):
@@ -219,20 +246,12 @@ class DFlash2DraftModel(nn.Module):
 
     def forward_backbone(self, ctx_taps, ctx_mask, ctx_positions, block_embeds, block_positions):
         """Return [B, 7, H] hidden states from an anchor and seven masks."""
-        positions = torch.cat((ctx_positions, block_positions), dim=-1)
-        key_valid = F.pad(ctx_mask, (0, BLOCK), value=True)
-        visible = (positions[:, None] > block_positions[:, :, None] - WINDOW) & key_valid[:, None]
+        positions, visible, key_valid = attention_geometry(ctx_mask, ctx_positions, block_positions, WINDOW)
         ctx = self.hidden_norm(linear(ctx_taps.flatten(-2), self.fc))
         x = block_embeds
         for layer in self.layers:
             x = layer(x, ctx, positions, block_positions, visible, key_valid)
         return self.norm(x)[:, 1:].contiguous()
-
-    def score_selector_reached(self, hidden, unary, pred_ids, top_k=TOP_K):
-        """Return candidate ids and [B, 7, top_k] scores on the actual predecessor path."""
-        values, ids = unary.topk(top_k, dim=-1)
-        scores = self.candidate_selector(hidden, values, ids, pred_ids.unsqueeze(-1)).squeeze(-2)
-        return ids, scores
 
     def save_checkpoint(self, out_dir, source_config_dir):
         root, source = Path(out_dir), Path(source_config_dir)

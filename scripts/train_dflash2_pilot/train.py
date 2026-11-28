@@ -15,17 +15,20 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 if __package__:
+    from .looped_model import BLOCK_SIZES, MAX_LOOP_PASSES, WINDOWS, Looped2LDFlash2, LoopedDFlash2Adapter
     from .model import (
-        BLOCK, GAMMA, HIDDEN, MASK_TOKEN_ID, NUM_TAPS, TOP_K, WINDOW,
+        BLOCK, HIDDEN, MASK_TOKEN_ID, NUM_TAPS, TOP_K, WINDOW,
         DFlash2DraftModel, embed_tokens, load_target_head_and_embed, softcap,
     )
 else:
+    from looped_model import BLOCK_SIZES, MAX_LOOP_PASSES, WINDOWS, Looped2LDFlash2, LoopedDFlash2Adapter
     from model import (
-        BLOCK, GAMMA, HIDDEN, MASK_TOKEN_ID, NUM_TAPS, TOP_K, WINDOW,
+        BLOCK, HIDDEN, MASK_TOKEN_ID, NUM_TAPS, TOP_K, WINDOW,
         DFlash2DraftModel, embed_tokens, load_target_head_and_embed, softcap,
     )
 
 DEFAULT_TEMPS = (0.25, 0.8, 1.0)
+LOOPED_ARCHS = {model.arch: model for model in (LoopedDFlash2Adapter, Looped2LDFlash2)}
 
 
 @dataclass(frozen=True)
@@ -36,7 +39,10 @@ class Sequence:
 
     @property
     def anchors(self):
-        return len(self.tokens) - self.prompt_len - BLOCK + 1
+        return self.anchor_count(BLOCK)
+
+    def anchor_count(self, block_size):
+        return max(0, len(self.tokens) - self.prompt_len - block_size + 1)
 
 
 def load_sequences(data_dir):
@@ -57,7 +63,7 @@ def load_sequences(data_dir):
         end = 0
         for seq in meta["seqs"]:
             offset, length, prompt_len = (seq[k] for k in ("offset", "length", "prompt_len"))
-            if offset != end or not 0 <= prompt_len <= length - BLOCK or offset + length > rows:
+            if offset != end or not 0 <= prompt_len <= length or offset + length > rows:
                 raise ValueError(f"Invalid sequence range in {path}: {seq}")
             end = offset + length
             sequences.append(Sequence(tokens[offset:end], taps[offset:end], prompt_len))
@@ -75,12 +81,13 @@ def split_sequences(sequences, fraction, seed):
 
 
 class Anchors:
-    def __init__(self, sequences):
+    def __init__(self, sequences, block_size=BLOCK):
         self.sequences = sequences
-        self.ends = np.cumsum([seq.anchors for seq in sequences]).tolist()
+        self.block_size = block_size
+        self.ends = np.cumsum([seq.anchor_count(block_size) for seq in sequences]).tolist()
 
     def __len__(self):
-        return self.ends[-1]
+        return self.ends[-1] if self.ends else 0
 
     def batch(self, indices, ctx_len, device):
         rows = []
@@ -94,19 +101,20 @@ class Anchors:
         ctx = np.zeros((size, width, NUM_TAPS, HIDDEN), dtype=np.uint16)
         ctx_mask = np.zeros((size, width), dtype=bool)
         ctx_pos = np.zeros((size, width), dtype=np.int64)
-        block_pos = np.empty((size, BLOCK), dtype=np.int64)
-        block_ids = np.full((size, BLOCK), MASK_TOKEN_ID, dtype=np.int64)
-        predecessors = np.empty((size, GAMMA), dtype=np.int64)
-        teacher = np.empty((size, GAMMA, HIDDEN), dtype=np.uint16)
+        gamma = self.block_size - 1
+        block_pos = np.empty((size, self.block_size), dtype=np.int64)
+        block_ids = np.full((size, self.block_size), MASK_TOKEN_ID, dtype=np.int64)
+        predecessors = np.empty((size, gamma), dtype=np.int64)
+        teacher = np.empty((size, gamma, HIDDEN), dtype=np.uint16)
         for i, (seq, anchor, start) in enumerate(rows):
             length = anchor - start
             ctx[i, :length] = seq.taps[start:anchor]
             ctx_mask[i, :length] = True
             ctx_pos[i, :length] = np.arange(start, anchor)
-            block_pos[i] = np.arange(anchor, anchor + BLOCK)
+            block_pos[i] = np.arange(anchor, anchor + self.block_size)
             block_ids[i, 0] = seq.tokens[anchor]
-            predecessors[i] = seq.tokens[anchor:anchor + GAMMA]
-            teacher[i] = seq.taps[anchor:anchor + GAMMA, -1]
+            predecessors[i] = seq.tokens[anchor:anchor + gamma]
+            teacher[i] = seq.taps[anchor:anchor + gamma, -1]
 
         def tensor(array):
             return torch.from_numpy(array).to(device)
@@ -118,19 +126,31 @@ class Anchors:
         )
 
 
-def configure_stage(model, stage, freeze_codebooks=False, lr_codebook=None):
+def configure_stage(model, stage, freeze_codebooks=False, lr_codebook=None, *,
+                    freeze_base=False, train_selector_projection=True, lr_mixer=None):
     full = stage == "full"
     model.requires_grad_(full)
-    # Keep FP32 master parameters and Adam moments while the model casts
-    # operands to BF16 at the reference model's rounding points.
-    if full:
+    selector = model.candidate_selector
+    # Keep FP32 master parameters and Adam moments for the trained components.
+    if freeze_base:
+        model.base.requires_grad_(False)
+        if train_selector_projection:
+            selector.hidden_projection.float().requires_grad_(True)
+        if full:
+            model.mixer.float()
+    elif full:
         model.float()
     else:
-        model.candidate_selector.float().requires_grad_(True)
+        selector.float().requires_grad_(True)
     if freeze_codebooks:
-        model.candidate_selector.predecessor_codebook.requires_grad_(False)
-        model.candidate_selector.successor_codebook.requires_grad_(False)
+        selector.predecessor_codebook.requires_grad_(False)
+        selector.successor_codebook.requires_grad_(False)
+    if getattr(model, "loop_passes", None) == 1:
+        model.mixer.requires_grad_(False)
 
+    selector_params = {id(parameter) for parameter in selector.parameters()}
+    mixer = getattr(model, "mixer", None)
+    mixer_params = {id(parameter) for parameter in mixer.parameters()} if mixer is not None else set()
     groups = {}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
@@ -138,16 +158,20 @@ def configure_stage(model, stage, freeze_codebooks=False, lr_codebook=None):
         codebook = name.endswith("_codebook")
         if codebook and lr_codebook is not None:
             component = "codebook"
+        elif id(parameter) in mixer_params:
+            component = "mixer"
         else:
-            component = "selector" if name.startswith("candidate_selector.") else "backbone"
+            component = "selector" if id(parameter) in selector_params else "backbone"
         # Decaying a codebook would update even the vocabulary rows with no gradient.
-        decay = 0.0 if parameter.ndim == 1 or codebook else 0.01
+        decay = 0.0 if parameter.ndim <= 1 or codebook else 0.01
         groups.setdefault((component, decay), []).append(parameter)
     param_groups = []
     for (component, decay), parameters in groups.items():
         group = {"name": component, "weight_decay": decay, "params": parameters}
         if component == "codebook":
             group["lr"] = lr_codebook
+        elif component == "mixer" and lr_mixer is not None:
+            group["lr"] = lr_mixer
         param_groups.append(group)
     return param_groups
 
@@ -167,7 +191,7 @@ def support_overlap(target, top_ids, scores, temperature):
 
 def tv_accept_rows(target, top_ids, scores, temperature):
     mass, overlap = support_overlap(target, top_ids, scores, temperature)
-    accept_loss = -overlap.clamp_min(1e-6).cumprod(-1).sum(-1) / GAMMA
+    accept_loss = -overlap.clamp_min(1e-6).cumprod(-1).sum(-1) / overlap.shape[-1]
     return mass - overlap + accept_loss.unsqueeze(-1)
 
 
@@ -177,22 +201,8 @@ def tv_rows(target, student, temperature):
     return 0.5 * (p - q).abs().sum(-1)
 
 
-def loss_rows(model, batch, embed, embed_norm, head, head_fp32, full, unary_weight,
-              *, loss_mode="tv_accept", temps=DEFAULT_TEMPS, ce_weight=0.0, grad_checkpoint=False,
-              teacher_bf16=False):
-    ctx, mask, positions, ids, block_positions, predecessors, teacher = batch
-    with torch.no_grad():
-        embeds = embed_tokens(ids, embed, embed_norm)
-        if teacher_bf16:
-            target = softcap(F.linear(teacher, head).float())
-        else:
-            target = softcap(F.linear(teacher.float(), head_fp32))
+def proposal_loss(model, hidden, target, head, predecessors, full, unary_weight, loss_mode, temps, ce_weight):
     with torch.set_grad_enabled(full and torch.is_grad_enabled()):
-        backbone_inputs = (ctx, mask, positions, embeds, block_positions)
-        if grad_checkpoint and torch.is_grad_enabled():
-            hidden = checkpoint(model.forward_backbone, *backbone_inputs, use_reentrant=False)
-        else:
-            hidden = model.forward_backbone(*backbone_inputs)
         unary = F.linear(hidden, head).float()
     tv_accept = loss_mode == "tv_accept"
     top_ids, scores = model.score_selector_reached(hidden, unary, predecessors, top_k=TOP_K)
@@ -214,7 +224,35 @@ def loss_rows(model, batch, embed, embed_norm, head, head_fp32, full, unary_weig
         else:
             unary_loss = 0.5 * 0.8 ** 2 * kl_rows(target, u_soft, 0.8) + 0.5 * kl_rows(target, u_soft, 1.0)
         selector_loss = selector_loss + unary_weight * unary_loss
-    return selector_loss, target, top_ids, scores
+    return selector_loss, top_ids, scores
+
+
+def loss_rows(model, batch, embed, embed_norm, head, head_fp32, full, unary_weight,
+              *, loss_mode="tv_accept", temps=DEFAULT_TEMPS, ce_weight=0.0, grad_checkpoint=False,
+              teacher_bf16=False, deep_supervision_weight=0.0):
+    ctx, mask, positions, ids, block_positions, predecessors, teacher = batch
+    with torch.no_grad():
+        embeds = embed_tokens(ids, embed, embed_norm)
+        if teacher_bf16:
+            target = softcap(F.linear(teacher, head).float())
+        else:
+            target = softcap(F.linear(teacher.float(), head_fp32))
+    with torch.set_grad_enabled(full and torch.is_grad_enabled()):
+        backbone_inputs = (ctx, mask, positions, embeds, block_positions)
+        options = {"return_all_passes": True} if deep_supervision_weight else {}
+        if grad_checkpoint and torch.is_grad_enabled():
+            hidden = checkpoint(model.forward_backbone, *backbone_inputs, use_reentrant=False, **options)
+        else:
+            hidden = model.forward_backbone(*backbone_inputs, **options)
+    intermediate = ()
+    if deep_supervision_weight:
+        hidden, intermediate = hidden
+    loss_inputs = (target, head, predecessors, full, unary_weight, loss_mode, temps, ce_weight)
+    loss, top_ids, scores = proposal_loss(model, hidden, *loss_inputs)
+    if intermediate:
+        aux_loss = sum(proposal_loss(model, h, *loss_inputs)[0] for h in intermediate) / len(intermediate)
+        loss = loss + deep_supervision_weight * aux_loss
+    return loss, target, top_ids, scores
 
 
 @torch.no_grad()
@@ -243,7 +281,7 @@ def validate(model, anchors, indices, args, device, target_weights, weights):
             mass, overlap = support_overlap(target, top_ids, scores, temperature)
             row_metrics["overlap_" + label] = overlap.mean(-1)
             row_metrics["calib_gap_" + label] = (mass - overlap).mean(-1)
-            row_metrics["pred_alpha_p1_" + label] = 1 + overlap.cumprod(-1).sum(-1)
+            row_metrics["pred_alpha_p1_" + label] = 1 + overlap.clamp_max(1.0).cumprod(-1).sum(-1)
             if label == "t08":
                 row_metrics["top16_mass_t08"] = mass.mean(-1)
         for key, value in row_metrics.items():
@@ -283,12 +321,26 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--model-dir", type=Path, required=True, help="Frozen target model")
-    parser.add_argument("--dflash2-dir", type=Path, required=True, help="Initial draft (use selector output for full stage)")
+    parser.add_argument("--dflash2-dir", type=Path, required=True, help="Initial draft or stock checkpoint for warm start")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--stage", choices=("selector", "full"), required=True)
+    parser.add_argument("--arch", choices=("dflash2", *LOOPED_ARCHS), default="dflash2")
+    parser.add_argument("--block-size", type=int, choices=BLOCK_SIZES, help="Draft block width (default 8)")
+    parser.add_argument("--window", type=int, choices=WINDOWS, help="Draft attention window (default 2048)")
+    parser.add_argument("--loop-passes", type=int, choices=range(1, MAX_LOOP_PASSES + 1),
+                        help="Recurrence passes (default 2 for adapter, 3 for looped_2l)")
+    parser.add_argument("--mixer-rank", type=int, help="Cross-pass mixer bottleneck width (default 128)")
+    parser.add_argument("--draft-loopcd-omega", type=float, help="Hidden contrast weight (default 0)")
+    parser.add_argument("--deep-supervision-weight", type=float, default=0.0,
+                        help="Training loss weight for mean intermediate exits in full-stage looped_2l")
+    parser.add_argument("--freeze-base", action="store_true",
+                        help="Train adapter mixer and selector projection with stock layers and codebooks frozen")
     parser.add_argument("--steps", type=int, default=1500)
-    parser.add_argument("--lr-selector", type=float, help="Defaults to 5e-5 for selector and 2e-5 for full")
+    parser.add_argument("--lr-selector", type=float,
+                        help="Defaults to 5e-5 for selector and 2e-5 for full. Set 0 for mixer-only adapter training.")
     parser.add_argument("--lr-backbone", type=float, default=2e-5)
+    parser.add_argument("--lr-mixer", type=float, default=1e-3,
+                        help="Learning rate for cross-pass mixer parameters in looped architectures")
     parser.add_argument("--warmup-frac", type=float, default=0.10, help="Fraction of training steps for LR warmup in either stage")
     parser.add_argument("--loss-mode", choices=("tv_accept", "kl"), default="tv_accept")
     parser.add_argument("--temps", type=parse_temps, default=DEFAULT_TEMPS,
@@ -303,21 +355,54 @@ def parse_args(argv=None):
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--val-frac", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ctx-len", type=int, default=WINDOW, help="Context taps retained per anchor")
+    parser.add_argument("--ctx-len", type=int, help="Context taps retained per anchor (default equals --window)")
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--val-anchors", type=int, default=0, help="Fixed held-out anchors (0 evaluates all)")
     parser.add_argument("--pos-decay", type=float, default=0.85)
     parser.add_argument("--unary-weight", type=float, default=1.0)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
+    checkpoint_config = args.dflash2_dir / "config.json"
+    saved = {}
+    if args.arch in LOOPED_ARCHS and checkpoint_config.is_file():
+        saved = json.loads(checkpoint_config.read_text()).get("looped_config", {})
+        if saved and saved.get("arch") != args.arch:
+            parser.error("--arch must match the looped checkpoint")
+    args.looped_checkpoint = bool(saved)
+    if "mixer_rank" in saved and args.mixer_rank not in (None, saved["mixer_rank"]):
+        parser.error("--mixer-rank must match the looped checkpoint")
+    defaults = {"block_size": BLOCK, "window": WINDOW, "mixer_rank": 128, "draft_loopcd_omega": 0.0}
+    if args.arch in LOOPED_ARCHS:
+        defaults["loop_passes"] = 2 if args.arch == "looped_adapter" else 3
+    for name, default in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, saved.get(name, default))
+    if args.ctx_len is None:
+        args.ctx_len = args.window
+    if args.arch != "looped_2l" and (args.block_size != BLOCK or args.window != WINDOW):
+        parser.error("Only --arch looped_2l supports a different block size or attention window")
+    if args.arch == "dflash2" and (args.loop_passes is not None or args.draft_loopcd_omega or args.mixer_rank != 128):
+        parser.error("Loop configuration requires a looped architecture")
+    if args.freeze_base and args.arch != "looped_adapter":
+        parser.error("--freeze-base requires --arch looped_adapter")
+    if args.freeze_base and args.lr_codebook is not None:
+        parser.error("--lr-codebook conflicts with --freeze-base")
+    if args.mixer_rank < 1 or not math.isfinite(args.draft_loopcd_omega) or args.draft_loopcd_omega < 0:
+        parser.error("--mixer-rank must be positive and --draft-loopcd-omega must be finite and nonnegative")
+    if not math.isfinite(args.deep_supervision_weight) or args.deep_supervision_weight < 0:
+        parser.error("--deep-supervision-weight must be finite and nonnegative")
+    if args.deep_supervision_weight and (args.arch != "looped_2l" or args.stage != "full" or args.loop_passes < 2):
+        parser.error("--deep-supervision-weight requires --arch looped_2l, --stage full, and --loop-passes >= 2")
     if args.lr_selector is None:
         args.lr_selector = 5e-5 if args.stage == "selector" else 2e-5
     if (min(args.batch_size, args.grad_accum, args.eval_every) < 1
-            or min(args.steps, args.val_anchors, args.ctx_len, args.seed) < 0 or args.ctx_len > WINDOW):
+            or min(args.steps, args.val_anchors, args.ctx_len, args.seed) < 0 or args.ctx_len > args.window):
         parser.error("Invalid step, batch, evaluation, context or seed argument")
-    floats = (args.val_frac, args.pos_decay, args.lr_selector, args.lr_backbone, args.unary_weight)
+    if args.lr_selector == 0 and not (args.freeze_base and args.stage == "full" and args.loop_passes > 1):
+        parser.error("--lr-selector 0 requires full-stage frozen-base adapter training with at least two passes")
+    floats = (args.val_frac, args.pos_decay, args.lr_selector, args.lr_backbone, args.lr_mixer, args.unary_weight)
     if (not all(map(math.isfinite, floats)) or not 0 < args.val_frac < 1 or not 0 < args.pos_decay <= 1
-            or min(args.lr_selector, args.lr_backbone) <= 0 or args.unary_weight < 0):
+            or args.lr_selector < 0 or args.lr_backbone <= 0 or args.lr_mixer <= 0 or args.unary_weight < 0):
         parser.error("Invalid validation fraction, learning rate, position decay or unary weight")
     if args.lr_codebook is not None and (not math.isfinite(args.lr_codebook) or args.lr_codebook <= 0):
         parser.error("--lr-codebook must be finite and positive")
@@ -326,6 +411,20 @@ def parse_args(argv=None):
     if not 0 <= args.warmup_frac <= 1:
         parser.error("--warmup-frac must be in [0, 1]")
     return args
+
+
+def load_draft(args, device):
+    if args.arch == "dflash2":
+        return DFlash2DraftModel.from_checkpoint(args.dflash2_dir, device)
+    model_class = LOOPED_ARCHS[args.arch]
+    config = {name: getattr(args, name) for name in (
+        "block_size", "window", "loop_passes", "mixer_rank", "draft_loopcd_omega",
+    )}
+    if args.looped_checkpoint:
+        return model_class.from_checkpoint(args.dflash2_dir, device, **config)
+    if args.arch == "looped_2l":
+        return Looped2LDFlash2.from_dflash2_checkpoint(args.dflash2_dir, device, **config)
+    return LoopedDFlash2Adapter(DFlash2DraftModel.from_checkpoint(args.dflash2_dir, device), **config)
 
 
 def main():
@@ -340,23 +439,36 @@ def main():
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("highest")
     rng = np.random.default_rng(args.seed)
-    train_seqs, val_seqs = split_sequences(load_sequences(args.data_dir), args.val_frac, args.seed)
-    train, val = Anchors(train_seqs), Anchors(val_seqs)
+    sequences = [seq for seq in load_sequences(args.data_dir) if seq.anchor_count(args.block_size)]
+    if len(sequences) < 2:
+        raise ValueError(f"Block size {args.block_size} requires at least two sequences with complete draft blocks")
+    train_seqs, val_seqs = split_sequences(sequences, args.val_frac, args.seed)
+    train, val = Anchors(train_seqs, args.block_size), Anchors(val_seqs, args.block_size)
     if 0 < args.val_anchors < len(val):
         val_indices = sorted(np.random.default_rng(args.seed).choice(len(val), args.val_anchors, replace=False))
     else:
         val_indices = range(len(val))
     print(f"train={len(train_seqs)} seqs, {len(train)} anchors; val={len(val_seqs)} seqs, "
           f"{len(val_indices)}/{len(val)} anchors", flush=True)
-    model = DFlash2DraftModel.from_checkpoint(args.dflash2_dir, device)
+    model = load_draft(args, device)
     embed, norm, head = load_target_head_and_embed(args.model_dir, device)
     target_weights = (embed, norm, head, None if args.teacher_bf16 else head.float())
-    position_weights = args.pos_decay ** torch.arange(GAMMA, device=device, dtype=torch.float32)
+    position_weights = args.pos_decay ** torch.arange(args.block_size - 1, device=device, dtype=torch.float32)
     position_weights /= position_weights.mean()
     full = args.stage == "full"
-    groups = configure_stage(model, args.stage, freeze_codebooks=args.freeze_codebooks, lr_codebook=args.lr_codebook)
+    groups = configure_stage(
+        model, args.stage, freeze_codebooks=args.freeze_codebooks, lr_codebook=args.lr_codebook,
+        freeze_base=args.freeze_base, train_selector_projection=args.lr_selector > 0, lr_mixer=args.lr_mixer,
+    )
+    architecture_metrics = {} if args.arch == "dflash2" else {
+        "arch": args.arch, "block_size": args.block_size, "gamma": args.block_size - 1,
+        "window": args.window, "loop_passes": args.loop_passes,
+    }
     for group in groups:
-        group.setdefault("lr", args.lr_backbone if group["name"] == "backbone" else args.lr_selector)
+        default_lr = args.lr_mixer if group["name"] == "mixer" else (
+            args.lr_backbone if group["name"] == "backbone" else args.lr_selector
+        )
+        group.setdefault("lr", default_lr)
     optimizer = torch.optim.AdamW(groups, foreach=False)
     base_rates = [g["lr"] for g in optimizer.param_groups]
     warmup = round(args.steps * args.warmup_frac)
@@ -382,6 +494,7 @@ def main():
                         model, batch, *target_weights, full, args.unary_weight,
                         loss_mode=args.loss_mode, temps=args.temps, ce_weight=args.ce_weight,
                         grad_checkpoint=args.grad_checkpoint, teacher_bf16=args.teacher_bf16,
+                        deep_supervision_weight=args.deep_supervision_weight,
                     )[0]
                     batch_loss = (loss * position_weights).mean() / args.grad_accum
                     batch_loss.backward()
@@ -412,7 +525,8 @@ def main():
                 if step == args.steps and args.steps > 0:
                     model.save_checkpoint(latest, args.dflash2_dir)
                 row = {"stage": args.stage, "step": step, "val_anchors": len(val_indices),
-                       "score": score, "best": improved, "elapsed_s": time.monotonic() - start, **metrics}
+                       "score": score, "best": improved, "elapsed_s": time.monotonic() - start,
+                       **architecture_metrics, **metrics}
                 line = json.dumps(row, allow_nan=False)
                 print(line, flush=True)
                 log.write(line + "\n")
