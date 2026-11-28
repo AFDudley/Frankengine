@@ -1,6 +1,6 @@
 // Prefill kernel timings with real layer weights (dense FP8 rows, NVFP4 and MXFP8 experts), rotating over layers
 // and caches so L2 does not serve the weights / keys from an earlier repetition. Per chunk size T: grouped MoE
-// (router + gate/up + down on real routing of random hidden rows), dense projections (proj + wo), relative
+// (router + gate/up + down/combine on real routing of random hidden rows), dense projections (proj + wo), relative
 // logits, sliding attention, full attention over an FP8 cache at 20K context, and full attention at 131K for
 // T = 2048. Prints ms, TFLOP/s of useful MMA work and GB/s of weight bytes. Needs the model (MODEL label) and
 // ~5 GB of GPU memory. Runs only with INGINE_BENCH=1.
@@ -52,13 +52,15 @@ T* dalloc(size_t n) {
 cudaStream_t g_stream;
 
 // median of `reps` timings of f(rep) (each call gets its repetition index to rotate inputs)
-float time_ms(const std::function<void(int)>& f, int reps = 6) {
+float time_ms(const std::function<void(int)>& f, int reps = 6, const std::function<void(int)>& prepare = {}) {
   cudaEvent_t a, b;
   cudaEventCreate(&a), cudaEventCreate(&b);
+  if (prepare) prepare(0);
   f(0);
   INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
   std::vector<float> t;
   for (int i = 0; i < reps; ++i) {
+    if (prepare) prepare(i + 1);
     cudaEventRecord(a, g_stream);
     f(i + 1);
     cudaEventRecord(b, g_stream);
@@ -94,9 +96,15 @@ int main(int argc, char** argv) {
   auto want = [&](const char* s) { return only == "all" || only.find(s) != std::string::npos; };
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   const cudaStream_t s = g_stream;
-  const int H = HIDDEN, maxT = 2048;
+  const int H = HIDDEN;
   std::vector<int> Ts = {64, 256, 1024, 2048};
   if (const char* ts = std::getenv("INGINE_BENCH_T")) Ts = {std::atoi(ts)};  // one chunk size (profiling)
+
+  const int maxT = *std::max_element(Ts.begin(), Ts.end());
+  if (maxT < 1 || maxT > 8192) {
+    std::fprintf(stderr, "INGINE_BENCH_T must be in [1,8192]\n");
+    return 2;
+  }
 
   std::vector<DeviceBuffer> storage;
   std::vector<Layer> nv;  // NVFP4 layers (sliding 1, 2, 3 and full 5)
@@ -115,9 +123,13 @@ int main(int argc, char** argv) {
     auto* wts = dalloc<float>(size_t(maxT) * 8);
     pk::MoeWork w{dalloc<int>(128), dalloc<int>(1), dalloc<int4>(pk::moe_tiles_capacity(maxT)), dalloc<int>(size_t(maxT) * 8),
                   dalloc<int>(size_t(maxT) * 8), dalloc<uint8_t>(size_t(maxT) * 8 * INTER),
-                  dalloc<uint8_t>(size_t(maxT) * 8 * (INTER / 16)), dalloc<float>(size_t(maxT) * 8)};
-    auto* act = dalloc<uint16_t>(size_t(maxT) * 8 * 1152);
-    auto* down = dalloc<uint16_t>(size_t(maxT) * 8 * H);
+                  dalloc<uint8_t>(size_t(maxT) * 8 * (INTER / 16)), dalloc<float>(size_t(maxT) * 8), dalloc<int>(128)};
+    const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
+    const bool fused = !combine || !*combine || std::strtol(combine, nullptr, 10) != 0;
+    auto* act = dalloc<__nv_bfloat16>(size_t(maxT) * 8 * INTER);
+    auto* down = fused ? nullptr : dalloc<__nv_bfloat16>(size_t(maxT) * 8 * H);
+    auto* acc = fused ? dalloc<float>(size_t(maxT) * H) : nullptr;
+    auto* sum = dalloc<__nv_bfloat16>(size_t(maxT) * H);
     auto route = [&](const Layer& L, int T) {
       gemm.run(bf(x), H, bf(L.router_bf16.data), H, logits, 128, true, T, 128, H, s);
       cudaMemsetAsync(w.counts, 0, 512, s);
@@ -132,22 +144,26 @@ int main(int argc, char** argv) {
     };
     for (auto* set : {&nv, &mx}) {
       const bool nvfp4 = set == &nv;
-      // per layer: route once (routing differs per layer), then time gate/up and down rotating over the layers
       for (int T : Ts) {
-        std::vector<int> touched(set->size());
-        // each layer's routing lives in its own work buffers? Routing is cheap: re-route inside the timed loop
-        // would add its time; instead time route+gemm and route alone.
-        const float t_route = time_ms([&](int r) { route((*set)[r % set->size()], T); });
-        const float t_up = time_ms([&](int r) {
-          const Layer& L = (*set)[r % set->size()];
-          route(L, T);
-          pk::moe_gate_up(experts(L), bf(x), T, w, reinterpret_cast<__nv_bfloat16*>(act), s);
-        }) - t_route;
+        const auto layer = [&](int r) -> const Layer& { return (*set)[r % set->size()]; };
+        const auto prepare_route = [&](int r) { route(layer(r), T); };
+        const __nv_bfloat16* input = nullptr;
+        const auto gate_up = [&](int r) {
+          input = pk::moe_gate_up_for_down(experts(layer(r)), bf(x), T, w, act, s);
+        };
+        const float t_route = time_ms(prepare_route);
+        const float t_up = time_ms(gate_up, 6, prepare_route);
         const float t_down = time_ms([&](int r) {
-          const Layer& L = (*set)[r % set->size()];
-          route(L, T);
-          pk::moe_down(experts(L), bf(act), T, w, reinterpret_cast<__nv_bfloat16*>(down), s);
-        }) - t_route;
+          const auto ex = experts(layer(r));
+          if (fused) pk::moe_down_combine(ex, input, T, w, wts, acc, sum, s);
+          else {
+            pk::moe_down(ex, input, T, w, down, s);
+            pk::moe_combine(down, wts, T, sum, s);
+          }
+        }, 6, [&](int r) {
+          prepare_route(r);
+          gate_up(r);
+        });
         // experts touched by the last routing
         std::vector<int> counts(128);
         INGINE_TEST_CUDA(cudaMemcpy(counts.data(), w.counts, 512, cudaMemcpyDeviceToHost));
@@ -155,7 +171,7 @@ int main(int argc, char** argv) {
         const double per_expert13 = nvfp4 ? 2304.0 * 1152 * (1 + 1.0 / 8) : 2304.0 * 2304 * (1 + 1.0 / 32);
         const double per_expert2 = per_expert13 / 2;
         const double fu = 2.0 * T * 8 * 2304 * 2304, fd = fu / 2;
-        std::printf("moe %s T=%4d: route %.3f ms | gate_up %.3f ms %6.1f TFLOP/s %6.0f GB/s | down %.3f ms %6.1f TFLOP/s "
+        std::printf("moe %s T=%4d: route %.3f ms | gate_up %.3f ms %6.1f TFLOP/s %6.0f GB/s | down+combine %.3f ms %6.1f TFLOP/s "
                     "%6.0f GB/s | %d experts\n",
                     nvfp4 ? "nvfp4" : "mxfp8", T, t_route, t_up, fu / t_up / 1e9, hit * per_expert13 / t_up / 1e6,
                     t_down, fd / t_down / 1e9, hit * per_expert2 / t_down / 1e6, hit);

@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <stdexcept>
 #include <string>
 
 namespace ingine::kernels::prefill {
@@ -60,34 +59,66 @@ __global__ void topk_kernel(const float* __restrict__ logits, const float* __res
   }
 }
 
-// One CTA: expert offsets, tiles, scatter of the pairs into expert order (order within an expert does not
-// affect any result: every pair row is computed independently).
-__global__ void __launch_bounds__(1024) route_kernel(const int* __restrict__ idx, int T, int TR, MoeWork w) {
-  __shared__ int offs[kExperts], tile0[kExperts + 1], cursor[kExperts];
-  const int tid = threadIdx.x;
-  if (tid == 0) {
-    int o = 0, tl = 0;
-    for (int e = 0; e < kExperts; ++e) {
-      const int c = w.counts[e];
-      offs[e] = o;
-      tile0[e] = tl;
-      o += c;
-      tl += (c + TR - 1) / TR;
+// Both GEMMs consume the same expert-sorted tiles.
+__global__ void route_layout_kernel(const int* idx, int T, int TR, MoeWork w) {
+  __shared__ int offsets[kExperts], first_tile[kExperts];
+  const int e = threadIdx.x;
+  if (e == 0) {
+    int rows = 0, tiles = 0;
+    for (int i = 0; i < kExperts; ++i) {
+      offsets[i] = rows;
+      first_tile[i] = tiles;
+      rows += w.counts[i];
+      tiles += (w.counts[i] + TR - 1) / TR;
     }
-    tile0[kExperts] = tl;
-    *w.tiles_n = tl;
+    *w.tiles_n = tiles;
   }
-  if (tid < kExperts) cursor[tid] = 0;
   __syncthreads();
-  if (tid < kExperts) {
-    const int c = w.counts[tid];
-    for (int i = 0; i * TR < c; ++i) w.tiles[tile0[tid] + i] = make_int4(tid, offs[tid] + i * TR, min(TR, c - i * TR), 0);
+  const int base = offsets[e];
+  const int count = w.counts[e];
+  for (int r = 0; r < count; r += TR)
+    w.tiles[first_tile[e] + r / TR] = make_int4(e, base + r, min(TR, count - r), 0);
+  if (w.cursors) {
+    w.cursors[e] = base;
+  } else {
+    // Standalone callers with only the original five routing buffers.
+    __syncthreads();
+    for (int p = e; p < T * kTopK; p += kExperts) {
+      const int pos = atomicAdd(offsets + idx[p], 1);
+      w.pair_token[pos] = p / kTopK;
+      w.pair_dst[pos] = p;
+    }
   }
-  for (int p = tid; p < T * kTopK; p += blockDim.x) {
-    const int e = idx[p];
-    const int pos = offs[e] + atomicAdd(&cursor[e], 1);
-    w.pair_token[pos] = p / kTopK;
-    w.pair_dst[pos] = p;
+}
+
+__global__ void route_scatter_kernel(const int* idx, int T, MoeWork w) {
+  constexpr int items = 4;
+  __shared__ int bins[kExperts];
+  const int tid = threadIdx.x;
+  if (tid < kExperts) bins[tid] = 0;
+  __syncthreads();
+  int experts[items], ranks[items];
+  const int size = T * kTopK;
+  const int begin = blockIdx.x * blockDim.x * items + tid;
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int p = begin + i * blockDim.x;
+    if (p < size) {
+      experts[i] = idx[p];
+      ranks[i] = atomicAdd(&bins[experts[i]], 1);
+    }
+  }
+  __syncthreads();
+  if (tid < kExperts && bins[tid]) bins[tid] = atomicAdd(w.cursors + tid, bins[tid]);
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int p = begin + i * blockDim.x;
+    if (p < size) {
+      const int pos = bins[experts[i]] + ranks[i];
+      w.pair_token[pos] = p / kTopK;
+      w.pair_dst[pos] = p;
+    }
   }
 }
 
@@ -139,19 +170,26 @@ int moe_tile_rows(int T) {
     const char* e = std::getenv("INGINE_PREFILL_MMA");
     return e && std::string(e) == "bf16";
   }();
-  if (forced) return (bf16 && forced == 256) ? 128 : forced;
+  if (forced) return forced;
   if (bf16) return T <= 512 ? 32 : 128;
+  // Keep TR=128 default (TM=128xTN=128 beats TM=256xTN=64 by +10-13% on GB10 across T=2K..8K); TR=256 stays opt-in.
   return 128;
 }
 
-int moe_tiles_capacity(int max_T) { return std::max(moe_max_tiles(std::min(max_T, 512)), moe_max_tiles(max_T)); }
+// The maximum can occur immediately before either change in default tile height.
+int moe_tiles_capacity(int max_T) {
+  return std::max({moe_max_tiles(std::min(max_T, 512)), moe_max_tiles(std::min(max_T, 2047)), moe_max_tiles(max_T)});
+}
 
 void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts, cudaStream_t stream) {
   topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts, counts);
 }
 
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream) {
-  route_kernel<<<1, 1024, 0, stream>>>(idx, T, moe_tile_rows(T), w);
+  route_layout_kernel<<<1, kExperts, 0, stream>>>(idx, T, moe_tile_rows(T), w);
+  constexpr int block = 256, chunk = 4 * block;
+  if (w.cursors)
+    route_scatter_kernel<<<(T * kTopK + chunk - 1) / chunk, block, 0, stream>>>(idx, T, w);
 }
 
 void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream) {

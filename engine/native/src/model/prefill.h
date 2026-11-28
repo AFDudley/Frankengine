@@ -79,9 +79,10 @@ class Prefiller {
   float *fpre_, *gpre_;
   float *router_logits_, *wts_;
   int* idx_;
-  int *counts_, *tiles_n_, *pair_token_, *pair_dst_;
+  int *counts_, *tiles_n_, *pair_token_, *pair_dst_, *route_cursors_;
+  float* moe_acc_f32_ = nullptr;
   int4* tiles_;
-  __nv_bfloat16 *act_, *down_, *moe_sum_;
+  __nv_bfloat16 *act_, *down_ = nullptr, *moe_sum_;
   std::uint8_t *moe_a_codes_ = nullptr, *moe_a_scales_ = nullptr;
   float *moe_a_factors_ = nullptr;
   float *partial_ = nullptr, *down_partial_ = nullptr;

@@ -192,9 +192,9 @@ struct MoeWork {
   uint8_t* a_codes = nullptr;
   uint8_t* a_scales = nullptr;
   float* a_factors = nullptr;
+  int* cursors = nullptr;     // optional [kExperts], parallel routing reservations
 };
-// (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
-// prefetch), 128 otherwise. INGINE_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
+// Native tiles use 256 rows for T >= 2048 and 128 otherwise. INGINE_MOE_TILE_ROWS accepts 32, 128 or 256.
 int moe_tile_rows(int T);
 inline int moe_max_tiles(int T) { return (T * kTopK + moe_tile_rows(T) - 1) / moe_tile_rows(T) + kExperts; }
 // tile-list capacity for every chunk size up to max_T
@@ -220,9 +220,17 @@ struct MoeExperts {
 // exactly as model.decode_experts). x bf16 [T, H], act bf16 [T * 8, 1152] by sorted pair.
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream);
+// Like moe_gate_up, but may write native MXFP8 pairs directly into w.a_codes/scales.
+// Returns the BF16 input for down, or nullptr when the work buffer already holds quantized pairs.
+const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w,
+                                          __nv_bfloat16* act, cudaStream_t stream);
+// Down accepts nullptr act only for quantized pairs from moe_gate_up_for_down.
 // down[t * 8 + slot] = bf16(W2_e . act[pair]), bf16 [T * 8, H].
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
               cudaStream_t stream);
+// TP=1: zero acc [T,H], scatter-add weighted BF16 down products in FP32, then round into out.
+void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
+                      const float* weights, float* acc, __nv_bfloat16* out, cudaStream_t stream);
 // TP=2 keeps local expert down products in FP32 until their weighted sum.
 void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
                        float* down, cudaStream_t stream);

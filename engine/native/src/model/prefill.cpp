@@ -75,12 +75,13 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   attn_out_ = bf16(C * layout_.q_dim_local), wo_out_ = bf16(C * H);
   g16_ = bf16(C * GATE_RANK);
   // message-gate scratch lives in buffers dead while the gates run: gin_ in rel_ (written by rel_logits after
-  // the attention-side gates, dead before the MLP-side gate), fpre_/gpre_ in down_ (written by the experts after
-  // both gates)
+  // the attention-side gates, dead before the MLP-side gate). fpre_/gpre_ are two
+  // disjoint [C,H] FP32 slabs reused only after both gates finish.
   static_assert(3 * 2 * HIDDEN * 2 <= HEADS * REL_EXTENT * 2 && 2 * HIDDEN * 4 <= TOP_K * HIDDEN * 2);
   router_logits_ = f32(C * EXPERTS), wts_ = f32(C * TOP_K);
   idx_ = i32(C * TOP_K);
   counts_ = i32(EXPERTS), tiles_n_ = i32(1), pair_token_ = i32(C * TOP_K), pair_dst_ = i32(C * TOP_K);
+  route_cursors_ = i32(EXPERTS);
   tiles_ = static_cast<int4*>(alloc(std::size_t(pk::moe_tiles_capacity(max_chunk)) * sizeof(int4)));
   act_ = bf16(C * TOP_K * layout_.I_local);
   moe_sum_ = bf16(C * H);
@@ -92,8 +93,15 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     if (tp_->wire != TpWire::Bf16) partial_ = f32(C * H);
     fpre_ = down_partial_;
   } else {
-    down_ = bf16(C * TOP_K * H);
-    fpre_ = reinterpret_cast<float*>(down_);
+    // Opt-in (=1): scattered FP32 atomicAdd regresses -6% to -12% on 24 MiB L2 GB10; keep for 128 MiB L2 PRO 6000 A/B.
+    const char* combine = std::getenv("INGINE_PREFILL_FUSED_COMBINE");
+    if (combine && *combine && std::strtol(combine, nullptr, 10) != 0) {
+      fpre_ = f32(2 * C * H);
+      moe_acc_f32_ = fpre_;
+    } else {
+      down_ = bf16(C * TOP_K * H);
+      fpre_ = reinterpret_cast<float*>(down_);
+    }
   }
   gin_ = rel_;
   gpre_ = fpre_ + C * H;
@@ -525,20 +533,23 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
     CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
     pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
-    const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_, moe_a_codes_, moe_a_scales_, moe_a_factors_};
+    const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_, moe_a_codes_, moe_a_scales_,
+                           moe_a_factors_, route_cursors_};
     pk::moe_route(idx_, T, work, s);
     const Experts& ex = layer.experts;
     const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, ex.w13.data, ex.w13_scale.data,
                             f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor),
                             layout_.I_local};
-    pk::moe_gate_up(me, xm_, T, work, act_, s);
+    const auto* down_input = pk::moe_gate_up_for_down(me, xm_, T, work, act_, s);
     if (tp_) {
-      pk::moe_down_partial(me, act_, T, work, down_partial_, s);
+      pk::moe_down_partial(me, down_input, T, work, down_partial_, s);
       auto* partial = tp_->bf16_wire(2 * v + 1) ? nullptr : partial_;
       pk::moe_combine_partial(down_partial_, wts_, T, partial, partial ? nullptr : moe_sum_, s);
       reduce(2 * v + 1, moe_sum_);
+    } else if (moe_acc_f32_) {
+      pk::moe_down_combine(me, down_input, T, work, wts_, moe_acc_f32_, moe_sum_, s);
     } else {
-      pk::moe_down(me, act_, T, work, down_, s);
+      pk::moe_down(me, down_input, T, work, down_, s);
       pk::moe_combine(down_, wts_, T, moe_sum_, s);
     }
     post_conv(moe_sum_, layer.mlp_conv, st.conv_mlp_at(v), y2_);

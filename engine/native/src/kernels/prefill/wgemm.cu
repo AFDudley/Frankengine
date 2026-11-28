@@ -7,8 +7,7 @@
 //    - NVFP4 (FMT=0): mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3
 //      3-stage async A pipeline (AS=3) + 2-stage 128B cache-line W pipeline (WK=256), W scales loaded directly
 //      into registers (uint4 per thread -> 0 SMEM), <= 46 KB/CTA -> 2 CTAs/SM on GB10.
-//      Supports TM=32xTN=128 (T<=512), TM=128xTN=128 (512<T<=1024), and TM=256xTN=64 (T>1024, 2x4 warps,
-//      eliminating 2-tile weight re-reads at T=2048).
+//      Supports TM=32xTN=128, TM=128xTN=128 and TM=256xTN=64 (2x4 warps).
 //    - MXFP8 (FMT=1): mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
 //      Checkpoint e4m3 codes (WK=128) and ue8m0 scales stream straight into MMA with zero weight dequantization.
 // 2. BF16 dequant-on-the-fly fallback (INGINE_PREFILL_MMA=bf16 or when scratch is null).
@@ -23,7 +22,7 @@
 namespace ingine::kernels::prefill {
 namespace {
 
-enum class Mode { Up, Down, DownPartial };
+enum class Mode { Up, Down, DownPartial, DownCombine };
 constexpr int FMT_NVFP4 = 0, FMT_MXFP8 = 1;
 
 constexpr int TN_DEFAULT = 128, BK = 64;
@@ -54,7 +53,28 @@ struct GemmArgs {
   const uint16_t* a = nullptr;
   MoeWork w;
   uint16_t* out = nullptr;
+  uint8_t* mx_codes = nullptr;   // distinct from gate/up MMA input until the last CTA finishes
+  uint8_t* mx_scales = nullptr;
+  const float* weights = nullptr;
+  float* acc = nullptr;
 };
+
+template <Mode MODE>
+__device__ __forceinline__ void store_down(const GemmArgs& g, int pair, int col, float x, float y) {
+  const int dst = g.w.pair_dst[pair];
+  if constexpr (MODE == Mode::DownCombine) {
+    const size_t offset = size_t(dst / kTopK) * kHidden + col;
+    const float weight = g.weights[dst];
+    atomicAdd(g.acc + offset, __fmul_rn(round_bf16(x), weight));
+    atomicAdd(g.acc + offset + 1, __fmul_rn(round_bf16(y), weight));
+  } else {
+    const size_t offset = size_t(dst) * kHidden + col;
+    if constexpr (MODE == Mode::DownPartial)
+      *reinterpret_cast<float2*>(reinterpret_cast<float*>(g.out) + offset) = make_float2(x, y);
+    else
+      *reinterpret_cast<uint32_t*>(g.out + offset) = pack_bf16x2(x, y);
+  }
+}
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src, int src_bytes = 4) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_addr(smem_dst)), "l"(gmem_src),
@@ -406,12 +426,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
         } else {
-          const int dst = g.w.pair_dst[pb + row];
-          const auto offset = size_t(dst) * kHidden + n0 + cl;
-          if constexpr (MODE == Mode::DownPartial)
-            *reinterpret_cast<float2*>(reinterpret_cast<float*>(g.out) + offset) = make_float2(c0, c1);
-          else
-            *reinterpret_cast<uint32_t*>(g.out + offset) = pack_bf16x2(c0, c1);
+          store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
       }
     }
@@ -420,7 +435,7 @@ __global__ void __launch_bounds__(NT, 2) wgemm_nvfp4_kernel(const GemmArgs g) {
 }
 
 // MXFP8 config: W scales loaded via __ldg directly into registers (0 SMEM for WSC!),
-// freeing SMEM for AS_M=2 (TM=128) or AS_M=3 (TM=32) and 2 CTAs/SM!
+// AS_M=1 for the large tiles and AS_M=3 for TM=32.
 template <int K, int TM, int TN_>
 struct Mxfp8Cfg {
   static constexpr int TN = TN_;
@@ -606,6 +621,13 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
     }
   }
   cp_wait<0>();
+  // All warps must finish their last ldmatrix before reusing the MMA staging area.
+  constexpr int cols = C::TN / 2;
+  static_assert(cols % 32 == 0 && TM * cols * sizeof(uint16_t) <= C::SMEM);
+  auto* activated = reinterpret_cast<uint16_t*>(smem);
+  if constexpr (MODE == Mode::Up) {
+    if (g.mx_codes) __syncthreads();
+  }
 
 #pragma unroll
   for (int mt = 0; mt < C::WM_ROWS / 16; ++mt) {
@@ -623,15 +645,35 @@ __global__ void __launch_bounds__(NT, 2) wgemm_mxfp8_kernel(const GemmArgs g) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
           const float sig = 1.f / (1.f + expf(-gt));
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
-          g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
+          const uint16_t bits = f2bf_bits(v);
+          if (g.mx_codes) activated[row * cols + cl / 2] = bits;
+          else g.out[size_t(pb + row) * I + (n0 + cl) / 2] = bits;
         } else {
-          const int dst = g.w.pair_dst[pb + row];
-          const auto offset = size_t(dst) * kHidden + n0 + cl;
-          if constexpr (MODE == Mode::DownPartial)
-            *reinterpret_cast<float2*>(reinterpret_cast<float*>(g.out) + offset) = make_float2(c0, c1);
-          else
-            *reinterpret_cast<uint32_t*>(g.out + offset) = pack_bf16x2(c0, c1);
+          store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
+      }
+    }
+  }
+  if constexpr (MODE == Mode::Up) {
+    if (g.mx_codes) {
+      __syncthreads();
+      // Eight lanes own one contiguous block of 32 BF16-rounded SwiGLU values.
+      // Each group is entirely active, including the final partial expert tile.
+      constexpr int scale_stride = ((I / 32 + 3) / 4) * 4;
+      for (int i = tid * 4; i < n * cols; i += NT * 4) {
+        const uint2 v = *reinterpret_cast<const uint2*>(activated + i);
+        const float a = bf_lo(v.x), b = bf_hi(v.x), c = bf_lo(v.y), d = bf_hi(v.y);
+        float amax = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
+        const unsigned group = 0xffu << (lane & ~7);
+#pragma unroll
+        for (int delta = 4; delta; delta >>= 1)
+          amax = fmaxf(amax, __shfl_xor_sync(group, amax, delta, 8));
+        const int ex = mx_exp(amax);
+        const float inv = mx_inv(ex);
+        const int pair = pb + i / cols, col = n0 / 2 + i % cols;
+        *reinterpret_cast<uint32_t*>(g.mx_codes + size_t(pair) * I + col) =
+            cvt_e4m3x4(a * inv, b * inv, c * inv, d * inv);
+        if ((lane & 7) == 0) g.mx_scales[size_t(pair) * scale_stride + col / 32] = uint8_t(ex + 127);
       }
     }
   }
@@ -697,7 +739,10 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
   const int tile_idx = blockIdx.x / NTILES_N;
   if (tile_idx >= *g.w.tiles_n) return;
   const int4 tile = g.w.tiles[tile_idx];
-  const int e = tile.x, pb = tile.y, n = tile.z;
+  // A native 256-row route may also feed the scratchless or mixed-format BF16 fallback.
+  const int first_row = blockIdx.y * TM;
+  if (first_row >= tile.z) return;
+  const int e = tile.x, pb = tile.y + first_row, n = min(TM, tile.z - first_row);
   const int n0 = (blockIdx.x % NTILES_N) * C::TN;
   const uint8_t* code_tile = g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
   const uint8_t* scale_tile = g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
@@ -848,12 +893,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           g.out[size_t(pb + row) * I + (n0 + cl) / 2] = f2bf_bits(v);
         } else {
-          const int dst = g.w.pair_dst[pb + row];
-          const auto offset = size_t(dst) * kHidden + n0 + cl;
-          if constexpr (MODE == Mode::DownPartial)
-            *reinterpret_cast<float2*>(reinterpret_cast<float*>(g.out) + offset) = make_float2(c0, c1);
-          else
-            *reinterpret_cast<uint32_t*>(g.out + offset) = pack_bf16x2(c0, c1);
+          store_down<MODE>(g, pb + row, n0 + cl, c0, c1);
         }
       }
     }
@@ -861,20 +901,16 @@ __global__ void __launch_bounds__(NT, 1) wgemm_bf16_kernel(const GemmArgs g) {
 }
 
 template <int FMT, Mode MODE, int K, int TM, int TN_, int I>
-void launch_native(const GemmArgs& g, int a_rows, int row_tiles, cudaStream_t stream) {
+void launch_native(const GemmArgs& g, int row_tiles, cudaStream_t stream) {
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
   const int grid = (NE / TN_) * row_tiles;
   if constexpr (FMT == FMT_NVFP4) {
-    constexpr int qthreads = ((K / 16) + 31) / 32 * 32;
-    quantize_nvfp4_rows_kernel<K><<<a_rows, qthreads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales, g.w.a_factors);
     constexpr int SMEM = Nvfp4Cfg<K, TM, TN_>::SMEM;
     static const cudaError_t attr = cudaFuncSetAttribute(wgemm_nvfp4_kernel<MODE, K, TM, TN_, I>,
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (attr != cudaSuccess) throw std::runtime_error("prefill wgemm nvfp4: shared memory attribute failed");
     wgemm_nvfp4_kernel<MODE, K, TM, TN_, I><<<grid, NT, SMEM, stream>>>(g);
   } else {
-    constexpr int qthreads = ((K / 32) + 31) / 32 * 32;
-    quantize_mxfp8_rows_kernel<K><<<a_rows, qthreads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales);
     constexpr int SMEM = Mxfp8Cfg<K, TM, TN_>::SMEM;
     static const cudaError_t attr = cudaFuncSetAttribute(wgemm_mxfp8_kernel<MODE, K, TM, TN_, I>,
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
@@ -883,22 +919,16 @@ void launch_native(const GemmArgs& g, int a_rows, int row_tiles, cudaStream_t st
   }
 }
 
-template <int FMT, Mode MODE, int K, int I = kInter>
-void launch_rows(const GemmArgs& g, int a_rows, int tm, int row_tiles, cudaStream_t stream) {
-  const MmaBackend backend = select_backend();
-  const bool has_scratch = (g.w.a_codes != nullptr && g.w.a_scales != nullptr &&
-                            (FMT == FMT_MXFP8 || g.w.a_factors != nullptr));
-  const bool use_native = has_scratch &&
-      ((FMT == FMT_NVFP4 && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only)) ||
-       (FMT == FMT_MXFP8 && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only)));
+template <int FMT, Mode MODE, int K, int I>
+void launch_row_tiles(const GemmArgs& g, int tm, int row_tiles, bool use_native, cudaStream_t stream) {
   if (use_native) {
-    if (tm == 32) launch_native<FMT, MODE, K, 32, 128, I>(g, a_rows, row_tiles, stream);
-    else if (tm == 256) launch_native<FMT, MODE, K, 256, 64, I>(g, a_rows, row_tiles, stream);
-    else launch_native<FMT, MODE, K, 128, 128, I>(g, a_rows, row_tiles, stream);
+    if (tm == 32) launch_native<FMT, MODE, K, 32, 128, I>(g, row_tiles, stream);
+    else if (tm == 256) launch_native<FMT, MODE, K, 256, 64, I>(g, row_tiles, stream);
+    else launch_native<FMT, MODE, K, 128, 128, I>(g, row_tiles, stream);
     return;
   }
   constexpr int NE = MODE == Mode::Up ? 2 * I : kHidden;
-  const int grid = (NE / TN_DEFAULT) * row_tiles;
+  const dim3 grid((NE / TN_DEFAULT) * row_tiles, tm == 256 ? 2 : 1);
   if (tm == 32) {
     constexpr int SMEM = Bf16Cfg<FMT, K, 32>::SMEM;
     static const cudaError_t attr =
@@ -914,6 +944,42 @@ void launch_rows(const GemmArgs& g, int a_rows, int tm, int row_tiles, cudaStrea
   }
 }
 
+bool native_mx(const MoeWork& w) {
+  const MmaBackend backend = select_backend();
+  return w.a_codes && w.a_scales && (backend == MmaBackend::Native || backend == MmaBackend::Mxfp8Only);
+}
+
+template <int FMT, Mode MODE, int K, int I = kInter>
+void launch_rows(const GemmArgs& g, int a_rows, int T, cudaStream_t stream) {
+  const auto backend = select_backend();
+  const bool use_native = FMT == FMT_MXFP8 ? native_mx(g.w) :
+      g.w.a_codes && g.w.a_scales && g.w.a_factors && (backend == MmaBackend::Native || backend == MmaBackend::Nvfp4Only);
+  if constexpr (MODE != Mode::Up) {
+    if (!g.a && (!use_native || FMT != FMT_MXFP8))
+      throw std::invalid_argument("prefill MoE down: null activation requires prequantized native MXFP8 input");
+  }
+  if constexpr (MODE == Mode::DownCombine) {
+    const auto err = cudaMemsetAsync(g.acc, 0, size_t(T) * kHidden * sizeof(float), stream);
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+  }
+  if (use_native) {
+    if constexpr (FMT == FMT_NVFP4) {
+      constexpr int threads = (K / 16 + 31) / 32 * 32;
+      quantize_nvfp4_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales, g.w.a_factors);
+    } else if (g.a) {
+      constexpr int threads = (K / 32 + 31) / 32 * 32;
+      quantize_mxfp8_rows_kernel<K><<<a_rows, threads, 0, stream>>>(g.a, g.w.a_codes, g.w.a_scales);
+    }
+  }
+  launch_row_tiles<FMT, MODE, K, I>(g, moe_tile_rows(T), moe_max_tiles(T), use_native, stream);
+}
+
+__global__ void fp32_to_bf16(const float4* __restrict__ acc, uint2* __restrict__ out) {
+  const size_t i = size_t(blockIdx.x) * (kHidden / 4) + threadIdx.x;
+  const float4 v = acc[i];
+  out[i] = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+}
+
 GemmArgs expert_args(const void* codes, const void* scales, const float* factors, const __nv_bfloat16* a,
                      const MoeWork& w, __nv_bfloat16* out) {
   GemmArgs g;
@@ -926,27 +992,63 @@ GemmArgs expert_args(const void* codes, const void* scales, const float* factors
   return g;
 }
 
-}  // namespace
-
-void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
-                 cudaStream_t stream) {
-  const GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act);
+void launch_gate_up(const MoeExperts& e, const GemmArgs& g, int T, cudaStream_t stream) {
   auto dispatch = [&]<int I>() {
-    const int rows = moe_tile_rows(T), tiles = moe_max_tiles(T);
-    if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Up, kHidden, I>(g, T, rows, tiles, stream);
-    else launch_rows<FMT_MXFP8, Mode::Up, kHidden, I>(g, T, rows, tiles, stream);
+    if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden, I>(g, T, T, stream);
+    else launch_rows<FMT_MXFP8, Mode::Up, kHidden, I>(g, T, T, stream);
   };
   if (e.inter == kInter) dispatch.template operator()<kInter>();
   else if (e.inter == kInter / 2) dispatch.template operator()<kInter / 2>();
   else throw std::invalid_argument("prefill MoE: unsupported intermediate width");
 }
 
+}  // namespace
+
+void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
+                 cudaStream_t stream) {
+  launch_gate_up(e, expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act), T, stream);
+}
+
+const __nv_bfloat16* moe_gate_up_for_down(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w,
+                                          __nv_bfloat16* act, cudaStream_t stream) {
+  static const bool fuse = [] {
+    const char* env = std::getenv("INGINE_PREFILL_FUSED_ACT_QUANT");
+    return !env || !*env || std::strtol(env, nullptr, 10) != 0;
+  }();
+  // NVFP4 needs the maximum across *all* N tiles of this row before encoding any block.
+  if (!fuse || e.fmt != FMT_MXFP8 || !native_mx(w)) {
+    moe_gate_up(e, x, T, w, act, stream);
+    return act;
+  }
+  GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, nullptr);
+  g.mx_codes = w.a_codes;
+  g.mx_scales = w.a_scales;
+  // act is otherwise dead. Fit the token-ordered gate input here so a finishing
+  // CTA cannot clobber inputs of another CTA with its pair-ordered down input.
+  static_assert(kTopK * (kInter / 2) * sizeof(*act) >= kHidden + kHidden / 32);
+  g.w.a_codes = reinterpret_cast<uint8_t*>(act);
+  g.w.a_scales = g.w.a_codes + size_t(T) * kHidden;
+  launch_gate_up(e, g, T, stream);
+  return nullptr;
+}
+
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
               cudaStream_t stream) {
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down);
   const int a_rows = T * kTopK;
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, a_rows, moe_tile_rows(T), moe_max_tiles(T), stream);
-  else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, a_rows, moe_tile_rows(T), moe_max_tiles(T), stream);
+  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, a_rows, T, stream);
+  else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, a_rows, T, stream);
+}
+
+void moe_down_combine(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
+                      const float* weights, float* acc, __nv_bfloat16* out, cudaStream_t stream) {
+  if (e.inter != kInter) throw std::invalid_argument("prefill MoE down combine requires unsharded experts");
+  GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, out);
+  g.weights = weights;
+  g.acc = acc;
+  if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::DownCombine, kInter>(g, T * kTopK, T, stream);
+  else launch_rows<FMT_MXFP8, Mode::DownCombine, kInter>(g, T * kTopK, T, stream);
+  fp32_to_bf16<<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const float4*>(acc), reinterpret_cast<uint2*>(out));
 }
 
 void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w,
@@ -955,9 +1057,8 @@ void moe_down_partial(const MoeExperts& e, const __nv_bfloat16* act, int T, cons
   if (e.inter != I) throw std::invalid_argument("prefill MoE partial: expected a TP=2 expert shard");
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, reinterpret_cast<__nv_bfloat16*>(down));
   const int a_rows = T * kTopK;
-  const int rows = moe_tile_rows(T), tiles = moe_max_tiles(T);
-  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::DownPartial, I>(g, a_rows, rows, tiles, stream);
-  else launch_rows<FMT_MXFP8, Mode::DownPartial, I>(g, a_rows, rows, tiles, stream);
+  if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::DownPartial, I>(g, a_rows, T, stream);
+  else launch_rows<FMT_MXFP8, Mode::DownPartial, I>(g, a_rows, T, stream);
 }
 
 }  // namespace ingine::kernels::prefill
